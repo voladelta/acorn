@@ -50,29 +50,6 @@ pub(super) fn tables(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     )
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Kept {
-  n: u64,
-  input: u64,
-  read: u64,
-  output: u64,
-  usd: f64,
-  at: i64,
-}
-
-impl From<Kept> for Spend {
-  fn from(k: Kept) -> Spend {
-    Spend {
-      n: k.n,
-      input: k.input,
-      read: k.read,
-      output: k.output,
-      usd: k.usd,
-      at: k.at,
-    }
-  }
-}
-
 /// A day's use of a kind of call: its day (YYYY-MM-DD, here), what the
 /// calls served, their sum.
 struct Usage {
@@ -247,15 +224,7 @@ impl Chat {
     self.hold(move |chat| {
       let id = chat.mem.count.saturating_sub(1);
       let spend = chat.turn_use(id).unwrap_or_default() + spend;
-      let kept = Kept {
-        n: spend.n,
-        input: spend.input,
-        read: spend.read,
-        output: spend.output,
-        usd: spend.usd,
-        at: spend.at,
-      };
-      let json = serde_json::to_string(&kept).unwrap_or_default();
+      let json = serde_json::to_string(&spend).unwrap_or_default();
       if let Err(err) = chat
         .mem
         .db
@@ -275,7 +244,7 @@ impl Chat {
       .query_row("select use from turns where msg = ?", [id], |r| r.get(0))
       .optional()
       .ok()??;
-    serde_json::from_str::<Kept>(&json).ok().map(Spend::from)
+    serde_json::from_str(&json).ok()
   }
 
   /// What the chat's calls used since `from` (ms; None: none).

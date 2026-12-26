@@ -35,7 +35,6 @@ use super::{Ask, End, Event, On, Out, Spec, Stop, Used, cache, nap, pace};
 use crate::wire::{Live, live_push};
 use crate::{Kind, Say, clip, config, price};
 use futures_util::StreamExt;
-use parking_lot::Mutex;
 use serde_json::Value;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -416,12 +415,12 @@ async fn request(ask: &Ask, on: &On, key: &str, body: &Value, cancel: &Cancellat
   };
   let seat = pace::fly(ask.model.name(), ask.yields.is_some(), cancel).await?;
   let (status, sent) = send(ask, on, key, body, &mut flight, cancel).await;
-  seat.land(status == 429 || status == 529);
+  seat.land(matches!(status.map(|s| s.as_u16()), Some(429 | 529)));
   Some(sent)
 }
 
-/// A request sent: its HTTP status (0: none came), and what it gave. A stop cuts it here, not by dropping it, so that what it used
-/// till then is still metered.
+/// A request sent: its HTTP status (None if no response arrived), and what it gave.
+/// A stop cuts it here, not by dropping it, so that what it used till then is still metered.
 async fn send(
   ask: &Ask,
   on: &On,
@@ -429,11 +428,10 @@ async fn send(
   body: &Value,
   flight: &mut cache::Flight,
   cancel: &CancellationToken,
-) -> (u16, Sent) {
+) -> (Option<reqwest::StatusCode>, Sent) {
   let json = body.to_string();
   let bytes = json.len();
   let mut read = Read::default();
-  let mut status = 0;
   let post = HTTP
     .post(url())
     .header("x-goog-api-key", key)
@@ -444,23 +442,25 @@ async fn send(
       res = tokio::time::timeout(IDLE, post) => Some(res),
       () = cancel.cancelled() => None,
   };
-  let (after, step, ok) = match res {
-    None => (None, fail("stopped", &[], Halt::Lost), false),
-    Some(Err(_)) => (None, silent(&[]), false),
-    Some(Ok(Err(err))) => (None, fail(&err.to_string(), &[], Halt::Busy), false),
+  let (status, after, step) = match res {
+    None => (None, None, fail("stopped", &[], Halt::Lost)),
+    Some(Err(_)) => (None, None, silent(&[])),
+    Some(Ok(Err(err))) => (None, None, fail(&err.to_string(), &[], Halt::Busy)),
     Some(Ok(Ok(res))) => {
-      status = res.status().as_u16();
+      let code = res.status();
       let after = header(&res, "retry-after").and_then(|v| retry_after(&v));
-      if res.status().is_success() {
-        let step = stream(res, key, on, flight, cancel, &mut read).await;
-        (after, step, true)
+      let step = if code.is_success() {
+        stream(res, key, on, flight, cancel, &mut read).await
       } else {
-        (after, refused(res, ask.model.name(), key, cancel).await, false)
-      }
+        refused(res, ask.model.name(), key, cancel).await
+      };
+      (Some(code), after, step)
     }
   };
   flight.end();
-  if ok && let Some(meter) = &ask.meter {
+  if status.is_some_and(|s| s.is_success())
+    && let Some(meter) = &ask.meter
+  {
     let usage = used(read.usage, read.bytes, body, bytes, flight.cached);
     let now = chrono::Utc::now();
     meter(Used {
@@ -556,26 +556,27 @@ async fn stream(
   cancel: &CancellationToken,
   read: &mut Read,
 ) -> Step {
-  let seen = Mutex::new(Vec::new());
+  let mut seen = Vec::new();
   let mut got = Got::default();
   let mut bytes = res.bytes_stream();
   let mut rest: Vec<u8> = Vec::new();
   loop {
     let chunk = tokio::select! {
         biased;
-        () = cancel.cancelled() => return fail("stopped", &seen.lock(), Halt::Lost),
+        () = cancel.cancelled() => return fail("stopped", &seen, Halt::Lost),
         chunk = tokio::time::timeout(IDLE, bytes.next()) => chunk,
     };
     let chunk = match chunk {
-      Err(_) => return silent(&seen.lock()),
-      Ok(None) => return fail("the stream ended early", &seen.lock(), Halt::Busy),
-      Ok(Some(Err(err))) => return fail(&err.to_string(), &seen.lock(), Halt::Busy),
+      Err(_) => return silent(&seen),
+      Ok(None) => return fail("the stream ended early", &seen, Halt::Busy),
+      Ok(Some(Err(err))) => return fail(&err.to_string(), &seen, Halt::Busy),
       Ok(Some(Ok(chunk))) => chunk,
     };
     rest.extend_from_slice(&chunk);
-    while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
-      let line: Vec<u8> = rest.drain(..=nl).collect();
-      let line = String::from_utf8_lossy(&line);
+    let mut start = 0;
+    while let Some(rel) = rest[start..].iter().position(|&b| b == b'\n') {
+      let line = String::from_utf8_lossy(&rest[start..start + rel]);
+      start += rel + 1;
       let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
         continue;
       };
@@ -584,14 +585,14 @@ async fn stream(
       }
       let ev: Value = match serde_json::from_str(data) {
         Ok(ev) => ev,
-        Err(err) => return fail(&err.to_string(), &seen.lock(), Halt::Busy),
+        Err(err) => return fail(&err.to_string(), &seen, Halt::Busy),
       };
       if Got::begun(&ev) {
         flight.begun();
       }
       let mut tell = |kind: Kind, text: &str, fresh: bool| {
         read.bytes += text.len() as u64;
-        live_push(&mut seen.lock(), kind, text, fresh);
+        live_push(&mut seen, kind, text, fresh);
         on(Event::Delta {
           kind,
           text: text.to_string(),
@@ -605,10 +606,13 @@ async fn stream(
           step.why = step.why.replace(key, super::PURGED);
         }
         return match step.halt {
-          Halt::Fail | Halt::Busy | Halt::Down => fail(&step.why, &seen.lock(), step.halt),
+          Halt::Fail | Halt::Busy | Halt::Down => fail(&step.why, &seen, step.halt),
           _ => step,
         };
       }
+    }
+    if start > 0 {
+      rest.drain(..start);
     }
   }
 }
@@ -708,6 +712,7 @@ async fn tool(ask: &Ask, tools: &[Spec], name: String, input: Value, cancel: &Ca
 #[cfg(test)]
 mod tests {
   use super::*;
+  use parking_lot::Mutex;
   use std::sync::atomic::{AtomicUsize, Ordering};
 
   pub(super) static DISPATCHED: AtomicUsize = AtomicUsize::new(0);
@@ -809,7 +814,7 @@ mod tests {
     let (status, sent) = API
       .scope(url, send(ask, on, "acorn-test-key", &body, &mut flight, cancel))
       .await;
-    (status, sent.step)
+    (status.map_or(0, |s| s.as_u16()), sent.step)
   }
 
   /// A request a stop cuts as it streams ends at once, what it said kept,

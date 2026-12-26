@@ -352,22 +352,20 @@ impl Memory {
         part = part.up();
       }
     }
-    for k in 0..2 {
-      let view = if k == 0 { &self.view } else { &self.seen };
-      let parts: Vec<Part> = view
-        .parts
-        .clone()
-        .into_iter()
-        .flat_map(|p| self.open_up(p, gone))
-        .collect();
-      let size = parts.iter().map(|&p| self.size(p)).sum();
-      let view = if k == 0 { &mut self.view } else { &mut self.seen };
-      (view.parts, view.size) = (parts, size);
-    }
+    let view = std::mem::take(&mut self.view.parts);
+    (self.view.parts, self.view.size) = self.rebuild_view(view, gone);
+    let seen = std::mem::take(&mut self.seen.parts);
+    (self.seen.parts, self.seen.size) = self.rebuild_view(seen, gone);
     self.fit(false);
     if let Err(err) = self.save() {
       eprintln!("memory: state: {err}");
     }
+  }
+
+  fn rebuild_view(&mut self, prev: Vec<Part>, gone: &HashSet<u64>) -> (Vec<Part>, usize) {
+    let parts: Vec<Part> = prev.into_iter().flat_map(|p| self.open_up(p, gone)).collect();
+    let size = parts.iter().map(|&p| self.size(p)).sum();
+    (parts, size)
   }
 
   /// A view's line, or, if gone, the lines under it left, kept.
@@ -666,7 +664,7 @@ mod tests {
     for part in [leaf, pair, four].into_iter().chain(above) {
       assert_eq!(mem.node(part), None, "{part:?} is let go");
     }
-    assert_eq!(mem.node(Part::new(2, 3)), Some(kept.clone()), "the rest stays");
+    assert_eq!(mem.node(Part::new(2, 3)), Some(kept), "the rest stays");
     let shown = |mem: &Memory| -> String { mem.view_blocks(mem.count).into_iter().map(|b| b.text).collect() };
     assert!(!shown(&mem).contains(key));
     for view in [&mem.view, &mem.seen] {

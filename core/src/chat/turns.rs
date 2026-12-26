@@ -10,7 +10,7 @@
 //! (every call's, or why there was none) sent to its asker; one that
 //! asked for an import begins it.
 
-use super::{Chat, Engine, Phase, Span, veil};
+use super::{Calling, Chat, Engine, Phase, Span, veil};
 use crate::ai::{self, Event as AiEvent};
 use crate::memory::{self, Msg};
 use crate::wire::{Event, Live, live_push};
@@ -229,8 +229,7 @@ impl Engine {
       let call = ai::ask(ask, chat.on_events(None));
       chat.phase = Phase::Calling {
         call: call.handle.clone(),
-        asked: true,
-        open: 0,
+        state: Calling::Model,
       };
       chat.change();
       call
@@ -253,13 +252,10 @@ impl Engine {
     }
     if !halt.is_cancelled() {
       chat.answer(&if end.ok {
-        end.text.clone()
+        end.text
       } else {
         format!("(no answer: {})", end.text)
       });
-    }
-    if !end.note.is_empty() {
-      chat.all(Event::Note(end.note.clone()));
     }
     chat.change();
   }
@@ -317,7 +313,7 @@ impl Chat {
   /// it).
   pub(super) fn from(&self) -> u64 {
     let first = self.wait.first().map_or(self.mem.count, |m| m.id);
-    self.mem.whole(first.min(self.mem.first(0, 0)))
+    self.mem.whole(first.min(self.mem.first(0, memory::Side::Chat)))
   }
 
   /// A thread's call's answer, joined to the turn's reply (none outside
@@ -553,21 +549,20 @@ impl Chat {
   /// The model is asked again once handed all it waits for, until its
   /// answer starts.
   fn asks(&mut self, ev: &AiEvent) {
-    let Phase::Calling { asked, open, .. } = &mut self.phase else {
+    let Phase::Calling { state, .. } = &mut self.phase else {
       return;
     };
-    let kind = match ev {
-      AiEvent::Entry { kind, .. } => Some(*kind),
-      AiEvent::Delta { .. } => None,
+    let prev = *state;
+    *state = match (ev, prev) {
+      (AiEvent::Entry { kind: Kind::Tool, .. }, Calling::Tools(n)) => Calling::Tools(n + 1),
+      (AiEvent::Entry { kind: Kind::Tool, .. }, Calling::Model | Calling::Streaming) => Calling::Tools(1),
+      (AiEvent::Entry { kind: Kind::Echo, .. }, Calling::Tools(n)) if n > 1 => Calling::Tools(n - 1),
+      (AiEvent::Entry { kind: Kind::Echo, .. }, _) => Calling::Model,
+      (AiEvent::Entry { kind: Kind::User, .. }, Calling::Model | Calling::Streaming) => Calling::Model,
+      (AiEvent::Entry { .. }, Calling::Tools(n)) => Calling::Tools(n),
+      (AiEvent::Delta { .. } | AiEvent::Entry { .. }, _) => Calling::Streaming,
     };
-    *open = match (ev, kind) {
-      (AiEvent::Delta { .. }, _) => 0,
-      (_, Some(Kind::Tool)) => *open + 1,
-      (_, Some(Kind::Echo)) => open.saturating_sub(1),
-      _ => *open,
-    };
-    let now = matches!(kind, Some(Kind::Echo | Kind::User)) && *open == 0;
-    if std::mem::replace(asked, now) != now {
+    if matches!(prev, Calling::Model) != matches!(*state, Calling::Model) {
       self.change();
     }
   }
@@ -721,8 +716,7 @@ mod tests {
       let call = ai::ask(chat.share(), Arc::new(|_| {}));
       chat.phase = Phase::Calling {
         call: call.handle.clone(),
-        asked: false,
-        open: 0,
+        state: Calling::Streaming,
       };
       let msg = chat.push(None, Kind::User, "already in the inbox");
       chat.take(msg);
@@ -750,8 +744,7 @@ mod tests {
       let call = ai::ask(chat.share(), Arc::new(|_| {}));
       chat.phase = Phase::Calling {
         call: call.handle.clone(),
-        asked: false,
-        open: 0,
+        state: Calling::Streaming,
       };
       let msg = chat.push(None, Kind::User, "cut in");
       chat.take(msg);
@@ -815,11 +808,10 @@ mod tests {
     let call = ai::ask(chat.share(), Arc::new(|_| {}));
     chat.phase = Phase::Calling {
       call: call.handle.clone(),
-      asked: false,
-      open: 0,
+      state: Calling::Streaming,
     };
     chat.take(Span { id: 1, end });
-    assert_eq!(chat.mem.first(0, 0), 0);
+    assert_eq!(chat.mem.first(0, memory::Side::Chat), 0);
     assert!(chat.from() > 0);
     assert!(chat.from() < end);
     // A later, smaller message must follow the deferred pages.

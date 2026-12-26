@@ -58,8 +58,7 @@ impl Memory {
         return Vec::new();
       };
       q.query_map([before.min(self.count)], |r| r.get(0))
-        .map(|rows| rows.flatten().collect())
-        .unwrap_or_default()
+        .map_or_default(|rows| rows.flatten().collect())
     };
     let user = "log = '' and i < ?1 and kind = 'user' and imported = 0";
     let mut new = ids(&format!(
@@ -82,8 +81,7 @@ impl Memory {
   /// Answers what it pinned, else why not. The caller saves.
   pub fn pin(&mut self, id: Option<u64>, before: u64) -> Result<String, String> {
     let id = match (id, self.new_said(before).as_slice()) {
-      (Some(id), _) => id,
-      (None, &[id]) => id,
+      (Some(id), _) | (None, &[id]) => id,
       (None, []) => return Err("No message of the user's to pin: give id.".into()),
       (None, new) => {
         let each: Vec<String> = new

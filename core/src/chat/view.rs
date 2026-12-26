@@ -9,7 +9,7 @@
 //! longer shows (web/src/model.ts `prune`), so a part new to the view, a
 //! block's halves and the overview's tops are told again each time.
 
-use super::{Chat, Engine, Eye, Phase};
+use super::{Calling, Chat, Engine, Eye, Phase};
 use crate::memory::{self, Part, local_time};
 use crate::wire::{Entry, Event, Node, Seg, State, Wait};
 use base64::Engine as _;
@@ -20,8 +20,12 @@ use std::sync::Arc;
 impl Chat {
   pub(super) fn state(&mut self) -> State {
     let wait = match &self.phase {
-      Phase::Calling { asked: true, .. } => Wait::Model,
-      Phase::Settling if !self.wait.is_empty() && self.mem.first(0, 0) < self.from() => Wait::Summaries,
+      Phase::Calling {
+        state: Calling::Model, ..
+      } => Wait::Model,
+      Phase::Settling if !self.wait.is_empty() && self.mem.first(0, memory::Side::Chat) < self.from() => {
+        Wait::Summaries
+      }
       Phase::Idle | Phase::Settling | Phase::Calling { .. } => Wait::None,
     };
     State {
@@ -287,8 +291,8 @@ impl Engine {
       let chat = self.lock();
       (chat.mem.count, chat.mem.levels(), chat.mem.view.parts.clone())
     };
-    let when = |chat: &mut Chat, a: u64, b: u64| {
-      let date = |chat: &mut Chat, id| chat.mem.message(id).map(|m| local_time(&m.date)).unwrap_or_default();
+    let when = |chat: &Chat, a: u64, b: u64| {
+      let date = |chat: &Chat, id| chat.mem.message(id).map_or_default(|m| local_time(&m.date));
       let first = date(chat, a);
       if a == b {
         first
@@ -296,7 +300,7 @@ impl Engine {
         format!("{first} – {}", date(chat, b))
       }
     };
-    let node = |chat: &mut Chat, part: Part, text: &str| {
+    let node = |chat: &Chat, part: Part, text: &str| {
       let (a, b) = part.span();
       item(
         &[
@@ -325,18 +329,18 @@ h4 {{ margin: .8em 0 .2em; color: #888; font-weight: normal; }} pre {{ margin: 0
 <section id=\"VIEW\">"
     )?;
     for part in view {
-      let mut chat = self.lock();
+      let chat = self.lock();
       let text = chat.mem.text(part).to_string();
-      write!(out, "{}", node(&mut chat, part, &text))?;
+      write!(out, "{}", node(&chat, part, &text))?;
     }
     write!(out, "</section>\n<section id=\"ROOT\">")?;
     for from in (0..count).step_by(PIECE as usize) {
-      let mut chat = self.lock();
+      let chat = self.lock();
       for i in from..(from + PIECE).min(count) {
         let Some(r) = chat.mem.message(i) else { continue };
         let head = [
           format!("ROOT #{i}"),
-          when(&mut chat, i, i),
+          when(&chat, i, i),
           r.kind.as_str().to_string(),
           format!("{} B", r.size),
         ];
@@ -347,8 +351,8 @@ h4 {{ margin: .8em 0 .2em; color: #888; font-weight: normal; }} pre {{ margin: 0
       write!(out, "</section>\n<section id=\"LVL{l}\">")?;
       let nodes = self.lock().mem.level(l);
       for (part, text) in nodes {
-        let mut chat = self.lock();
-        write!(out, "{}", node(&mut chat, part, &text))?;
+        let chat = self.lock();
+        write!(out, "{}", node(&chat, part, &text))?;
       }
     }
     writeln!(out, "</section>")?;

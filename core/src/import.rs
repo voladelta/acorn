@@ -32,9 +32,6 @@ const PRICE: (f64, f64, f64) = (187.0, 735.0, 628.0);
 /// Approximate repricing by the output rate ($7.50 vs $0.60 per million).
 const HYDROGEN_PRICE_FACTOR: f64 = 12.5;
 
-/// The apps a session is of: each its program on this machine and its website.
-pub const APPS: [&str; 2] = ["Claude", "ChatGPT"];
-
 /// Where each app's website gives its export, a zip it emails.
 pub const EXPORTS: [(&str, &str); 2] = [
   ("Claude", "Settings › Privacy › Export data"),
@@ -293,9 +290,7 @@ impl Session {
   /// As listed to pick, in columns: its day, its messages at a glance,
   /// where (a folder short, a chat's title).
   pub fn cells(&self) -> [String; 3] {
-    let day = chrono::DateTime::parse_from_rfc3339(&self.start)
-      .map(|d| d.format("%b %d, %Y").to_string())
-      .unwrap_or_default();
+    let day = chrono::DateTime::parse_from_rfc3339(&self.start).map_or_default(|d| d.format("%b %d, %Y").to_string());
     let place = match self.place.strip_prefix("session in ") {
       Some(dir) => path_short(dir),
       None => {

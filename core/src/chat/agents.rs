@@ -651,7 +651,7 @@ impl Engine {
   async fn view(&self, halt: &CancellationToken) -> Result<View, String> {
     let from = {
       let chat = self.lock();
-      chat.mem.whole(chat.mem.first(0, 0))
+      chat.mem.whole(chat.mem.first(0, crate::memory::Side::Chat))
     };
     if !self.settle(from, halt).await {
       return Err("Stopped.".into());

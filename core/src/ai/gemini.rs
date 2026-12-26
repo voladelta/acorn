@@ -173,81 +173,95 @@ fn thought_text(step: &Value) -> impl Iterator<Item = &str> {
     .filter_map(|part| part["text"].as_str())
 }
 
-#[derive(Default)]
+enum Body {
+  Output(String),
+  Thought(String),
+  Call(String),
+  Other,
+}
+
 struct Building {
   step: Value,
-  args: String,
-  text: String,
-  summary: String,
+  body: Body,
   closed: bool,
 }
 
 impl Building {
-  fn start(&mut self, on: &mut impl FnMut(Kind, &str, bool)) {
-    let step = &self.step;
-    match step["type"].as_str() {
+  fn new(step: Value, on: &mut impl FnMut(Kind, &str, bool)) -> Self {
+    let body = match step["type"].as_str() {
       Some("model_output") => {
-        for part in output_text(step) {
+        let mut text = String::new();
+        for part in output_text(&step) {
           if !part.is_empty() {
-            on(Kind::Acorn, part, self.text.is_empty());
-            self.text.push_str(part);
+            on(Kind::Acorn, part, text.is_empty());
+            text.push_str(part);
           }
         }
+        Body::Output(text)
       }
       Some("thought") => {
-        for part in thought_text(step) {
+        let mut summary = String::new();
+        for part in thought_text(&step) {
           if !part.is_empty() {
-            on(Kind::Mind, part, self.summary.is_empty());
-            self.summary.push_str(part);
+            on(Kind::Mind, part, summary.is_empty());
+            summary.push_str(part);
           }
         }
+        Body::Thought(summary)
       }
       Some("function_call") => {
         if let Some(name) = step["name"].as_str() {
           on(Kind::Tool, &format!("{name} "), true);
         }
+        let mut args = String::new();
         match &step["arguments"] {
-          Value::String(args) if !args.is_empty() => {
-            self.args.push_str(args);
-            on(Kind::Tool, args, false);
+          Value::String(s) if !s.is_empty() => {
+            args.push_str(s);
+            on(Kind::Tool, s, false);
           }
-          Value::Object(args) if !args.is_empty() => {
+          Value::Object(map) if !map.is_empty() => {
             on(Kind::Tool, &step["arguments"].to_string(), false);
           }
           _ => {}
         }
+        Body::Call(args)
       }
-      _ => {}
+      _ => Body::Other,
+    };
+    Building {
+      step,
+      body,
+      closed: false,
     }
   }
 
   fn delta(&mut self, delta: &Value, on: &mut impl FnMut(Kind, &str, bool)) {
     let value = |key| delta[key].as_str().unwrap_or_default();
-    match value("type") {
-      "text" => {
+    match (value("type"), &mut self.body) {
+      ("text", Body::Output(buf)) => {
         let text = value("text");
         if !text.is_empty() {
-          on(Kind::Acorn, text, self.text.is_empty());
-          self.text.push_str(text);
+          on(Kind::Acorn, text, buf.is_empty());
+          buf.push_str(text);
         }
       }
-      "thought_summary" => {
+      ("thought_summary", Body::Thought(buf)) => {
         if let Some(text) = delta["content"]["text"].as_str()
           && !text.is_empty()
         {
-          on(Kind::Mind, text, self.summary.is_empty());
-          self.summary.push_str(text);
+          on(Kind::Mind, text, buf.is_empty());
+          buf.push_str(text);
         }
       }
-      "thought_signature" => {
+      ("thought_signature", _) => {
         if delta["signature"].is_string() {
           self.step["signature"].clone_from(&delta["signature"]);
         }
       }
-      "arguments_delta" => {
+      ("arguments_delta", Body::Call(buf)) => {
         let args = value("arguments");
         if !args.is_empty() {
-          self.args.push_str(args);
+          buf.push_str(args);
           on(Kind::Tool, args, false);
         }
       }
@@ -256,13 +270,13 @@ impl Building {
   }
 
   fn finish(mut self) -> Result<Value, String> {
-    match self.step["type"].as_str() {
-      Some("function_call") if !self.args.is_empty() => {
+    match self.body {
+      Body::Call(args) if !args.is_empty() => {
         self.step["arguments"] =
-          serde_json::from_str(&self.args).map_err(|_| "Gemini sent malformed function arguments".to_string())?;
+          serde_json::from_str(&args).map_err(|_| "Gemini sent malformed function arguments".to_string())?;
       }
-      Some("model_output") if !self.text.is_empty() => self.step["content"] = json!([text(&self.text)]),
-      Some("thought") if !self.summary.is_empty() => self.step["summary"] = json!([text(&self.summary)]),
+      Body::Output(buf) if !buf.is_empty() => self.step["content"] = json!([text(&buf)]),
+      Body::Thought(buf) if !buf.is_empty() => self.step["summary"] = json!([text(&buf)]),
       _ => {}
     }
     Ok(self.step)
@@ -272,7 +286,7 @@ impl Building {
 #[derive(Default)]
 pub struct Got {
   steps: BTreeMap<u64, Building>,
-  terminal: Value,
+  terminal: Option<Value>,
   pub usage: Option<Usage>,
 }
 
@@ -284,7 +298,7 @@ impl Got {
   pub fn read(&mut self, ev: &Value, on: &mut impl FnMut(Kind, &str, bool)) -> bool {
     match ev["event_type"].as_str() {
       Some("interaction.completed" | "error") => {
-        self.terminal = ev.clone();
+        self.terminal = Some(ev.clone());
         self.usage = ev["interaction"]["usage"]
           .as_object()
           .map(|_| usage(&ev["interaction"]["usage"]));
@@ -303,12 +317,7 @@ impl Got {
   fn read_step(&mut self, index: u64, kind: &str, ev: &Value, on: &mut impl FnMut(Kind, &str, bool)) {
     match kind {
       "step.start" => {
-        let mut building = Building {
-          step: ev["step"].clone(),
-          ..Building::default()
-        };
-        building.start(on);
-        self.steps.insert(index, building);
+        self.steps.insert(index, Building::new(ev["step"].clone(), on));
       }
       "step.delta" => {
         if let Some(step) = self.steps.get_mut(&index) {
@@ -381,8 +390,11 @@ impl Got {
   }
 
   fn outcome(&self) -> (Halt, String) {
-    let interaction = &self.terminal["interaction"];
-    let error = self.terminal.get("error").unwrap_or(&interaction["errors"][0]);
+    let Some(terminal) = &self.terminal else {
+      return (Halt::Busy, "the Gemini stream ended before completion".into());
+    };
+    let interaction = &terminal["interaction"];
+    let error = terminal.get("error").unwrap_or(&interaction["errors"][0]);
     let code = error["code"].as_str().unwrap_or_default();
     let status = interaction["status"].as_str().unwrap_or("failed");
     if status == "incomplete" {

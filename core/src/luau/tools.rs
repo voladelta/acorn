@@ -303,10 +303,7 @@ async fn web_fetch(lua: Lua, who: Caller, (url, opts): (String, Option<Table>)) 
 async fn decide_all(lua: Lua, who: Caller, (state, questions): (Value, Value)) -> Told {
   let state: Json = lua.from_value(state)?;
   let questions: Json = lua.from_value(questions)?;
-  let names: Vec<_> = questions
-    .as_object()
-    .map(|q| q.keys().cloned().collect())
-    .unwrap_or_default();
+  let names: Vec<_> = questions.as_object().map_or_default(|q| q.keys().cloned().collect());
   let call = Call::start(&who.run, "decide", &names.join(", "));
   let cancel = call.cancel.clone();
   let got = match decide::ask(&state, &questions, &cancel).await {

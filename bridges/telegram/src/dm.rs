@@ -78,13 +78,28 @@ fn media(msg: &Value) -> Option<&str> {
     .find_map(|k| msg[*k]["file_id"].as_str())
 }
 
-/// Where a turn answers, kept from entry to entry: loud, whether it was
-/// begun on Telegram or by a timer; room, the group and message it began
-/// by (none: the DM).
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub struct Route {
-  pub loud: bool,
-  pub room: Option<(i64, i64)>,
+/// Where a turn answers, kept from entry to entry: the owner's DM (loud
+/// if begun on Telegram or by a timer), or a group as a reply to a message
+/// (always loud).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+  Dm { loud: bool },
+  Room { chat: i64, msg: i64 },
+}
+
+impl Default for Route {
+  fn default() -> Self {
+    Route::Dm { loud: true }
+  }
+}
+
+impl Route {
+  pub fn room_chat(self) -> Option<i64> {
+    match self {
+      Route::Room { chat, .. } => Some(chat),
+      Route::Dm { .. } => None,
+    }
+  }
 }
 
 /// Where an entry goes: the DM, or a group as a reply to a message.
@@ -110,32 +125,30 @@ fn room_of(via: &str) -> Option<(i64, i64)> {
 pub fn mirrored(entry: &Entry, route: &mut Route, assistant: impl Fn(&str) -> bool) -> Option<(String, bool, To)> {
   let via = entry.via.as_deref();
   let text = entry.text.trim();
-  let to = route.room.map_or(To::Dm, |(chat, msg)| To::Room(chat, msg));
-  let quiet = !route.loud;
+  let (quiet, to) = match *route {
+    Route::Dm { loud } => (!loud, To::Dm),
+    Route::Room { chat, msg } => (false, To::Room(chat, msg)),
+  };
   match entry.kind {
     Kind::User => {
       match via {
-        Some(VIA) => *route = Route { loud: true, room: None },
+        Some(VIA) => *route = Route::Dm { loud: true },
         Some(APP) => {
-          *route = Route {
-            loud: false,
-            room: None,
-          };
+          *route = Route::Dm { loud: false };
           let quote = text.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n");
           return Some((format!("You, in Acorn:\n{quote}"), true, To::Dm));
         }
-        Some(v) if room_of(v).is_some() => {
-          *route = Route {
-            loud: true,
-            room: room_of(v),
+        Some(v) => {
+          if let Some((chat, msg)) = room_of(v) {
+            *route = Route::Room { chat, msg };
           }
         }
-        _ => {}
+        None => {}
       }
       None
     }
     Kind::Work if via == Some(TIMER) => {
-      *route = Route { loud: true, room: None };
+      *route = Route::Dm { loud: true };
       None
     }
     Kind::Work => {
@@ -209,7 +222,7 @@ async fn typist(tg: Arc<Tg>, typing: Arc<Typing>) {
         () = tg.stop.cancelled() => return,
     }
     let fresh = typing.last.lock().is_none_or(|t| t.elapsed() >= SHOWN);
-    let at = tg.route.lock().room.map(|(chat, _)| chat).or(tg.owner());
+    let at = tg.route.lock().room_chat().or_else(|| tg.owner());
     if typing.busy.load(Ordering::Relaxed)
       && fresh
       && let Some(chat) = at

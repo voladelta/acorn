@@ -54,7 +54,7 @@ fn file(tg: &Tg, id: i64) -> PathBuf {
 
 /// What a message says, as kept: its text or caption, else what it holds.
 pub fn what(msg: &Value) -> Option<String> {
-  let caption = msg["caption"].as_str().map(|c| format!(" {c}")).unwrap_or_default();
+  let caption = msg["caption"].as_str().map_or_default(|c| format!(" {c}"));
   if let Some(text) = msg["text"].as_str() {
     return Some(text.to_string());
   }
@@ -348,7 +348,7 @@ async fn read_room(tg: &Tg, id: i64, room: &Room, input: &Value, now: i64, cance
 
 /// A text posted to a recorded room, and kept among its messages.
 async fn tell_room(tg: &Tg, id: i64, room: &Room, input: &Value, now: i64) -> Out {
-  if tg.route.lock().room.is_some_and(|(chat, _)| chat == id) {
+  if tg.route.lock().room_chat() == Some(id) {
     return Out::fail(format!(
       "You are answering in «{}» already: your reply is posted there, so just answer.",
       room.title

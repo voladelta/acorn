@@ -157,7 +157,7 @@ impl Tg {
       state: Mutex::new(state),
       me: OnceLock::new(),
       home,
-      route: Mutex::new(dm::Route { loud: true, room: None }),
+      route: Mutex::new(dm::Route::default()),
       stop: CancellationToken::new(),
     })
   }
@@ -390,11 +390,8 @@ impl Tg {
           rooms::forget(&self, id);
           self.save(&self.state.lock());
           self
-            .tell_owner(&format!(
-              "I was removed from «{}»; its messages are erased.",
-              room.title
-            ))
-            .await;
+            .home
+            .notice(format!("I was removed from «{}»; its messages are erased.", room.title));
         }
       }
       _ => {}
@@ -451,7 +448,7 @@ impl Tg {
         room.title, room.kind, room.title
       )
     };
-    self.tell_owner(&said).await;
+    self.home.notice(said);
   }
 
   /// A group become a supergroup: its room, under its new id.
@@ -468,12 +465,6 @@ impl Tg {
       rooms::moved(self, from, to);
       self.save(&state);
     }
-  }
-
-  /// A word to the owner: a note in the chat, which reaches their DM
-  /// as all it says does (`dm`).
-  async fn tell_owner(&self, text: &str) {
-    self.home.notice(text.to_string());
   }
 
   /// Whether a group's message calls on the bot: the owner's, naming it

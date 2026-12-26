@@ -325,7 +325,7 @@ fn the_dm_gets_what_the_assistant_says_and_buzzes_only_for_telegram() {
     via: via.map(str::to_string),
   };
   let max = |n: &str| n == "Max";
-  let mut route = Route { loud: true, room: None };
+  let mut route = Route::default();
   let mut see = |e: Entry| mirrored(&e, &mut route, max);
   let dm = |t: &str, quiet| Some((t.to_string(), quiet, To::Dm));
   assert_eq!(see(entry(Kind::User, "hi", Some(VIA))), None);
@@ -337,7 +337,11 @@ fn the_dm_gets_what_the_assistant_says_and_buzzes_only_for_telegram() {
     dm("**Max:**\nIt holds.", false)
   );
   assert_eq!(
-    see(entry(Kind::Work, "[Scout]\nreport\n\nFull chat: unfold(\"Scout\")", None)),
+    see(entry(
+      Kind::Work,
+      "[Scout]\nreport\n\nFull chat: unfold(\"Scout\")",
+      None
+    )),
     None
   );
   // from the app: quoted, and the turn quiet
@@ -412,7 +416,7 @@ async fn the_owner_calling_on_the_bot_in_a_group_is_said_and_no_one_else() {
 async fn the_group_a_turn_answers_gets_no_second_post() {
   let (tg, _heard, asked, _dir) = tg(plain, Some(OWNER)).await;
   tg.clone().update(&added(-100, OWNER)).await;
-  tg.route.lock().room = Some((-100, 16));
+  *tg.route.lock() = Route::Room { chat: -100, msg: 16 };
   let cancel = CancellationToken::new();
   let twice = rooms::tool(&tg, "tell_room", &json!({"room": -100, "text": "hi"}), &cancel).await;
   assert!(twice.text.contains("already"), "{}", twice.text);
@@ -677,7 +681,7 @@ async fn the_chats_files_go_by_their_kind_a_refused_one_as_a_document() {
 
 #[test]
 fn a_reply_of_files_alone_reaches_the_dm() {
-  let mut route = Route { loud: true, room: None };
+  let mut route = Route::default();
   let entry = Entry {
     kind: Kind::Acorn,
     text: String::new(),

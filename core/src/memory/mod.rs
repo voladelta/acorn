@@ -355,6 +355,22 @@ struct Saved {
   work: Work,
 }
 
+/// Which compaction queue a node belongs to: the live chat or a background import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Side {
+  Chat = 0,
+  Import = 1,
+}
+
+impl Side {
+  const ALL: [Side; 2] = [Side::Chat, Side::Import];
+
+  fn idx(self) -> usize {
+    self as usize
+  }
+}
+
 /// The chat's memory. db: chat.db, shared with `chat::usage`; count: the
 /// pages logged whole; open: those after, not whole yet; pins: the
 /// messages pinned (`pins`), in order; work: what ran, as last saved;
@@ -380,8 +396,8 @@ pub struct Memory {
   pub view: View,
   pub seen: View,
   ready: [Vec<BTreeSet<u64>>; 2],
-  pub busy: HashMap<u64, usize>,
-  sides: HashMap<u64, usize>,
+  pub busy: HashMap<u64, Side>,
+  sides: HashMap<u64, Side>,
   pub paused: bool,
   pub done: bool,
   pub made: Vec<Part>,
@@ -682,10 +698,9 @@ impl Memory {
     }
   }
 
-  /// The message of the (k+1)th node not built of a side (0: the chat's,
-  /// 1: an import's) at level 0, else the count.
-  pub fn first(&self, k: usize, side: usize) -> u64 {
-    self.ready[side]
+  /// The message of the (k+1)th node not built of a side at level 0, else the count.
+  pub fn first(&self, k: usize, side: Side) -> u64 {
+    self.ready[side.idx()]
       .first()
       .and_then(|q| q.iter().nth(k))
       .copied()
@@ -695,7 +710,7 @@ impl Memory {
   /// A node ready (on), or no more (built).
   fn ready(&mut self, part: Part, on: bool) {
     let side = self.side(part);
-    let levels = &mut self.ready[side];
+    let levels = &mut self.ready[side.idx()];
     if levels.len() <= part.l as usize {
       levels.resize(part.l as usize + 1, BTreeSet::new());
     }
@@ -707,23 +722,26 @@ impl Memory {
     }
   }
 
-  /// A node's side: 1 if its last message is imported, else 0.
-  pub fn side(&mut self, part: Part) -> usize {
+  /// A node's side: `Side::Import` if its last message is imported, else `Side::Chat`.
+  pub fn side(&mut self, part: Part) -> Side {
     let last = part.span().1;
     if let Some(&side) = self.sides.get(&last) {
       return side;
     }
-    let side = usize::from(self.message(last).is_some_and(|m| m.imported));
+    let side = if self.message(last).is_some_and(|m| m.imported) {
+      Side::Import
+    } else {
+      Side::Chat
+    };
     self.sides.insert(last, side);
     side
   }
 
   /// What node (l,i)'s summary serves: an import, or the chat.
   pub fn served(&mut self, part: Part) -> Served {
-    if self.side(part) == 1 {
-      Served::Import
-    } else {
-      Served::Compactor
+    match self.side(part) {
+      Side::Import => Served::Import,
+      Side::Chat => Served::Compactor,
     }
   }
 
@@ -734,13 +752,13 @@ impl Memory {
   /// starts them).
   pub fn starts(&mut self) -> (Vec<Built>, Vec<Built>) {
     let (mut free, mut jobs) = (Vec::new(), Vec::new());
-    for side in [0, 1] {
-      if side == 1 && self.paused {
+    for side in Side::ALL {
+      if side == Side::Import && self.paused {
         continue;
       }
       let end = self.first(JOBS - 1, side);
       let mut next: Vec<Part> = Vec::new();
-      for (l, queue) in self.ready[side].iter().enumerate() {
+      for (l, queue) in self.ready[side.idx()].iter().enumerate() {
         next.extend(
           queue
             .iter()
@@ -787,7 +805,7 @@ impl Memory {
   }
 
   /// How many nodes of a side build.
-  pub fn running(&self, side: usize) -> usize {
+  pub fn running(&self, side: Side) -> usize {
     self.busy.values().filter(|&&s| s == side).count()
   }
 
@@ -991,9 +1009,7 @@ pub fn iso_now() -> String {
 
 /// An ISO date here, as "2026-10-26 14:03:05" ("" if not one).
 pub fn local_time(iso: &str) -> String {
-  DateTime::parse_from_rfc3339(iso)
-    .map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
-    .unwrap_or_default()
+  DateTime::parse_from_rfc3339(iso).map_or_default(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
 fn root(i: u64, msg: Msg) -> Root {
@@ -1078,16 +1094,7 @@ pub fn flat(text: &str) -> String {
 
 /// A text's first NODE bytes, whole characters.
 pub fn cut(text: &str) -> &str {
-  clip(text, NODE)
-}
-
-/// A text's first `most` bytes, whole characters.
-fn clip(text: &str, most: usize) -> &str {
-  let mut end = text.len().min(most);
-  while !text.is_char_boundary(end) {
-    end -= 1;
-  }
-  &text[..end]
+  &text[..text.floor_char_boundary(NODE)]
 }
 
 /// What a line written for NODE bytes comes out under them at: NODE less
@@ -1105,7 +1112,7 @@ pub fn over(line: &str, asked: usize) -> (String, usize) {
     "Too long: your last line for this <input> was {} bytes, and the limit is\ntighter than it reads to you. Write the whole line again within {most} bytes,\nthe length of this ruler, cutting the least valuable items:\n{}\nYour last line, up to where it passes this ruler:\n{}| ← LIMIT",
     line.len(),
     "-".repeat(most),
-    clip(line, most)
+    &line[..line.floor_char_boundary(most)]
   );
   (said, most)
 }

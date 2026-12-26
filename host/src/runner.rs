@@ -29,16 +29,34 @@ pub struct Plan {
   pub budget: f64,
 }
 
+#[derive(Clone, Copy)]
+struct ChildPids {
+  /// The pid to KILL: bwrap, or the server.
+  outer: i32,
+  /// The pid to TERM: the server itself.
+  inner: i32,
+}
+
+#[derive(Default)]
+struct Process {
+  /// The server's token, read at each start.
+  token: Option<String>,
+  child: Option<ChildPids>,
+}
+
+struct ClearChild<'a>(&'a Mutex<Process>);
+
+impl Drop for ClearChild<'_> {
+  fn drop(&mut self) {
+    self.0.lock().unwrap().child = None;
+  }
+}
+
 pub struct Runner {
   pub id: String,
   pub home: PathBuf,
   pub run: PathBuf,
-  /// The server's token, read at each start.
-  token: Mutex<String>,
-  /// The pid to TERM: the server itself.
-  pid: Mutex<Option<i32>>,
-  /// The pid to KILL: bwrap, or the server.
-  outer: Mutex<Option<i32>>,
+  process: Mutex<Process>,
   stop: watch::Sender<bool>,
   done: watch::Sender<bool>,
 }
@@ -48,8 +66,8 @@ impl Runner {
     sock(&self.run)
   }
 
-  pub fn token(&self) -> String {
-    self.token.lock().unwrap().clone()
+  pub fn token(&self) -> Option<String> {
+    self.process.lock().unwrap().token.clone()
   }
 
   /// Starts it, and keeps it up until `end`.
@@ -60,9 +78,7 @@ impl Runner {
       id: id.to_string(),
       home,
       run,
-      token: Mutex::new(String::new()),
-      pid: Mutex::new(None),
-      outer: Mutex::new(None),
+      process: Mutex::new(Process::default()),
       stop: watch::channel(false).0,
       done: watch::channel(false).0,
     });
@@ -103,8 +119,8 @@ impl Runner {
     crate::store::make_dir(&self.home)?;
     crate::store::make_dir(&self.run)?;
     crate::store::make_dir(&sock_dir)?;
-    *self.token.lock().unwrap() = token(&self.run)?;
-    let token = self.token();
+    let token = token(&self.run)?;
+    self.process.lock().unwrap().token = Some(token.clone());
     let log = open_log(&self.run.join("server.log"))?;
     let sock = self.sock();
     // the pipe bwrap tells its child's pid through
@@ -163,30 +179,32 @@ impl Runner {
       .spawn()
       .map_err(|e| format!("can't start: {e}"))?;
     let outer = child.id().map(|p| p as i32);
-    *self.outer.lock().unwrap() = outer;
-    *self.pid.lock().unwrap() = outer;
+    self.process.lock().unwrap().child = outer.map(|outer| ChildPids { outer, inner: outer });
+    let _clear = ClearChild(&self.process);
     if let Some((r, w)) = info {
       drop(w);
-      *self.pid.lock().unwrap() = sandboxed(r).await.or(outer);
+      if let Some(inner) = sandboxed(r).await
+        && let Some(pids) = &mut self.process.lock().unwrap().child
+      {
+        pids.inner = inner;
+      }
     }
     let status = child.wait().await.map_err(|e| e.to_string())?;
-    *self.pid.lock().unwrap() = None;
-    *self.outer.lock().unwrap() = None;
     Ok(status.to_string())
   }
 
   /// TERMs it; KILLs it if it is still up after `grace`.
   pub async fn end(&self, grace: Duration) {
     let _ = self.stop.send(true);
-    if let Some(pid) = *self.pid.lock().unwrap() {
+    if let Some(pids) = self.process.lock().unwrap().child {
       // SAFETY: a signal to a pid of ours
-      unsafe { libc::kill(pid, libc::SIGTERM) };
+      unsafe { libc::kill(pids.inner, libc::SIGTERM) };
     }
     let mut done = self.done.subscribe();
     if tokio::time::timeout(grace, done.wait_for(|&d| d)).await.is_err() {
-      if let Some(pid) = *self.outer.lock().unwrap() {
+      if let Some(pids) = self.process.lock().unwrap().child {
         // bwrap's --die-with-parent and pid namespace take the rest down
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+        unsafe { libc::kill(pids.outer, libc::SIGKILL) };
       }
       let _ = tokio::time::timeout(Duration::from_secs(2), done.wait_for(|&d| d)).await;
     }

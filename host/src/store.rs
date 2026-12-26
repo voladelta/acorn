@@ -72,19 +72,16 @@ pub fn random_hex(n: usize) -> String {
 /// `u` and 10 random lowercase letters and digits.
 pub fn new_id() -> String {
   const ABC: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+  let mut urandom = std::fs::File::open("/dev/urandom").expect("random bytes");
   let mut bytes = [0u8; 10];
-  std::fs::File::open("/dev/urandom")
-    .and_then(|mut f| f.read_exact(&mut bytes))
-    .expect("random bytes");
+  urandom.read_exact(&mut bytes).expect("random bytes");
   // 252 is 7 * 36: the bytes above it would favor some letters
-  let mut id = String::from("u");
-  for b in bytes {
-    let mut b = b;
+  let mut id = String::with_capacity(11);
+  id.push('u');
+  for mut b in bytes {
     while b >= 252 {
       let mut one = [0u8; 1];
-      std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut one))
-        .expect("random bytes");
+      urandom.read_exact(&mut one).expect("random bytes");
       b = one[0];
     }
     id.push(ABC[(b % 36) as usize] as char);
@@ -102,11 +99,6 @@ pub fn sha256(text: &str) -> String {
 /// Equal, in time that doesn't tell where they differ.
 pub fn same(a: &str, b: &str) -> bool {
   a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
-}
-
-/// Whether `id` is one of ours in shape (it names a directory).
-pub fn is_id(id: &str) -> bool {
-  id.len() == 11 && id.starts_with('u') && id[1..].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 pub struct Store {

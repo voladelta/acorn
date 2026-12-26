@@ -95,6 +95,17 @@ pub struct Engine {
   after: tokio::sync::Mutex<()>,
 }
 
+/// What a running call is currently waiting on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Calling {
+  /// Handed everything it waits for; waiting on the model to begin answering.
+  Model,
+  /// Streaming output or between model entries, with no tool calls open.
+  Streaming,
+  /// Waiting on `n` (> 0) tool calls to finish.
+  Tools(usize),
+}
+
 /// Where the chat's turn is. A turn runs from its first message taken
 /// till no message waits: it settles (waits for the summaries before its
 /// messages), calls, then settles again.
@@ -104,9 +115,8 @@ pub(super) enum Phase {
   /// Between calls: the summaries before its messages awaited, or its
   /// next step decided.
   Settling,
-  /// Its call runs: whether its model is asked (handed all it waits for,
-  /// its answer not begun), its tool calls without results.
-  Calling { call: Handle, asked: bool, open: usize },
+  /// Its call runs.
+  Calling { call: Handle, state: Calling },
 }
 
 /// The chat. phase: where its turn is; halt: what stops the turn (a quit);
@@ -146,8 +156,8 @@ pub struct Chat {
   found: Vec<import::Session>,
   then: Option<import::Want>,
   reply: Option<String>,
-  /// When a wipe waiting on a held purge is woken (ms; 0: none).
-  wake: i64,
+  /// When a wipe waiting on a held purge is woken (ms).
+  wake: Option<i64>,
   /// Secrets purged by their text, in the order purged (one purged again
   /// is listed again): written `[purged]` in whatever is logged (`push`)
   /// or streams (`veil`) after, and in what a call whose prompt was built
@@ -240,7 +250,7 @@ impl Engine {
         found: Vec::new(),
         then: None,
         reply: None,
-        wake: 0,
+        wake: None,
         secrets: Vec::new(),
       }),
       events,
@@ -330,7 +340,7 @@ impl Engine {
       if halt.is_cancelled() {
         return false;
       }
-      if self.lock().mem.first(0, 0) >= end {
+      if self.lock().mem.first(0, memory::Side::Chat) >= end {
         return true;
       }
       tokio::select! {
@@ -398,11 +408,7 @@ impl Chat {
   /// system prompt (its assistant's personality after Acorn's, a
   /// thread's asker, then the facts it sees), its assistant's effort.
   pub fn share(&self) -> ai::Ask {
-    let asks = self
-      .with
-      .as_ref()
-      .map(super::assistant::Assistant::asking)
-      .unwrap_or_default();
+    let asks = self.with.as_ref().map_or_default(super::assistant::Assistant::asking);
     let head = crate::tools::master(&self.me.work(), self.with.is_some())
       + &self.me.personality()
       + &asks
@@ -602,10 +608,10 @@ impl Chat {
     if let Some(till) = self.mem.held_till().filter(|&t| t > now) {
       // Only on the runtime: the wipe's own thread lets the chat go too,
       // and the next drop on a runtime's thread sets the timer then.
-      if self.wake != till
+      if self.wake != Some(till)
         && let Ok(rt) = tokio::runtime::Handle::try_current()
       {
-        self.wake = till;
+        self.wake = Some(till);
         let this = self.this.clone();
         rt.spawn(async move {
           tokio::time::sleep(std::time::Duration::from_millis((till - now) as u64 + 1)).await;

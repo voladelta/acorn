@@ -67,8 +67,12 @@ impl Memory {
 
   /// The first missing leaf among the sides whose summaries are running.
   fn seen_end(&self) -> u64 {
-    let chat = self.first(0, 0);
-    if self.paused { chat } else { chat.min(self.first(0, 1)) }
+    let chat = self.first(0, super::Side::Chat);
+    if self.paused {
+      chat
+    } else {
+      chat.min(self.first(0, super::Side::Import))
+    }
   }
 
   pub(crate) fn compaction_blocks(&self, part: Part) -> Vec<crate::Block> {

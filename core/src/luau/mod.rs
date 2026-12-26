@@ -118,8 +118,7 @@ fn docs() -> String {
     return docs.clone();
   }
   let joined = |docs: &BTreeMap<String, String>| docs.values().cloned().collect::<Vec<_>>().join("\n");
-  let got = Vm::new(&dir, &dir).and_then(|vm| {
-    let mut vm = vm;
+  let got = Vm::new(&dir, &dir).and_then(|mut vm| {
     vm.refresh().map_err(mlua::Error::runtime)?;
     Ok(joined(&vm.docs))
   });

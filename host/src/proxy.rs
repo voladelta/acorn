@@ -8,7 +8,7 @@ use crate::runner::{self, Plan, Runner};
 use crate::store::{self, Store};
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
@@ -145,45 +145,79 @@ async fn forward(State(host): State<Arc<Host>>, mut req: Request) -> Response {
     headers.remove(hop);
   }
   headers.insert(header::HOST, HeaderValue::from_static("localhost"));
-  let Some((stream, token)) = reach(&runner).await else {
-    return (
-      StatusCode::SERVICE_UNAVAILABLE,
-      "Your Acorn is starting. Try again in a moment.\n",
-    )
-      .into_response();
+  // only the path goes on: the server is on a socket
+  let path = req.uri().path_and_query().map_or("/", |p| p.as_str()).to_string();
+  *req.uri_mut() = path.parse().unwrap_or_default();
+
+  let deadline = Instant::now() + UP_WAIT;
+  let retryable = matches!(*req.method(), Method::GET | Method::HEAD);
+  if retryable {
+    let (parts, _) = req.into_parts();
+    loop {
+      let Some((stream, token)) = reach(&runner, deadline).await else {
+        return starting();
+      };
+      let mut attempt = Request::from_parts(parts.clone(), Body::empty());
+      attempt
+        .headers_mut()
+        .insert(header::COOKIE, format!("acorn_token={token}").parse().unwrap());
+      match send_once(stream, attempt).await {
+        Ok(res) => return strip_token_cookie(res),
+        Err(e) if Instant::now() < deadline => {
+          let _ = e;
+          tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(e) => return bad_gateway(e),
+      }
+    }
+  }
+
+  let Some((stream, token)) = reach(&runner, deadline).await else {
+    return starting();
   };
   req
     .headers_mut()
     .insert(header::COOKIE, format!("acorn_token={token}").parse().unwrap());
-  let (mut send, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
-    Ok(pair) => pair,
-    Err(e) => return bad_gateway(e),
-  };
+  match send_once(stream, req).await {
+    Ok(res) => strip_token_cookie(res),
+    Err(e) => bad_gateway(e),
+  }
+}
+
+async fn send_once(
+  stream: tokio::net::UnixStream,
+  req: Request,
+) -> Result<hyper::Response<hyper::body::Incoming>, hyper::Error> {
+  let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
   tokio::spawn(async move {
     let _ = conn.await;
   });
-  // only the path goes on: the server is on a socket
-  let path = req.uri().path_and_query().map_or("/", |p| p.as_str()).to_string();
-  *req.uri_mut() = path.parse().unwrap_or_default();
-  match send.send_request(req).await {
-    Ok(res) => {
-      let (mut parts, body) = res.into_parts();
-      // the server's own cookie stays between it and the host
-      let kept: Vec<HeaderValue> = parts
-        .headers
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .filter(|v| !v.to_str().is_ok_and(|v| v.trim_start().starts_with("acorn_token=")))
-        .cloned()
-        .collect();
-      parts.headers.remove(header::SET_COOKIE);
-      for v in kept {
-        parts.headers.append(header::SET_COOKIE, v);
-      }
-      Response::from_parts(parts, Body::new(body))
-    }
-    Err(e) => bad_gateway(e),
+  send.send_request(req).await
+}
+
+fn strip_token_cookie(res: hyper::Response<hyper::body::Incoming>) -> Response {
+  let (mut parts, body) = res.into_parts();
+  // the server's own cookie stays between it and the host
+  let kept: Vec<HeaderValue> = parts
+    .headers
+    .get_all(header::SET_COOKIE)
+    .iter()
+    .filter(|v| !v.to_str().is_ok_and(|v| v.trim_start().starts_with("acorn_token=")))
+    .cloned()
+    .collect();
+  parts.headers.remove(header::SET_COOKIE);
+  for v in kept {
+    parts.headers.append(header::SET_COOKIE, v);
   }
+  Response::from_parts(parts, Body::new(body))
+}
+
+fn starting() -> Response {
+  (
+    StatusCode::SERVICE_UNAVAILABLE,
+    "Your Acorn is starting. Try again in a moment.\n",
+  )
+    .into_response()
 }
 
 fn denied() -> Response {
@@ -206,20 +240,18 @@ async fn whose(host: &Arc<Host>, value: String) -> Result<Option<String>, Status
 }
 
 /// A connection to a person's server and the token it takes, waited for
-/// while it starts: UP_WAIT at most.
-async fn reach(runner: &Runner) -> Option<(tokio::net::UnixStream, String)> {
-  let started = Instant::now();
+/// while it starts: until `deadline` at most.
+async fn reach(runner: &Runner, deadline: Instant) -> Option<(tokio::net::UnixStream, String)> {
   let sock = runner.sock();
   loop {
     // the token is read at each start of the server
-    let token = runner.token();
-    if !token.is_empty()
+    if let Some(token) = runner.token()
       && let Some(held) = runner::hold(&sock)
       && let Ok(stream) = tokio::net::UnixStream::connect(held.path()).await
     {
       return Some((stream, token));
     }
-    if started.elapsed() >= UP_WAIT {
+    if Instant::now() >= deadline {
       return None;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;

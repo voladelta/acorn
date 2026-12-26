@@ -179,7 +179,6 @@ pub struct End {
   pub ok: bool,
   pub text: String,
   pub left: Vec<Say>,
-  pub note: String,
   pub stop: Option<Stop>,
 }
 

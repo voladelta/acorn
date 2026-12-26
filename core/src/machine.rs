@@ -173,8 +173,13 @@ pub async fn shell(command: &str, workdir: &Path, timeout: f64, cancel: Cancella
   let mut child = bash(command, workdir).spawn().map_err(|err| err.to_string())?;
   let pid = child.id().map_or(0, |p| p as i32);
   let exited = Arc::new(AtomicBool::new(false));
-  let mut reap = Reap(pid, exited.clone());
-  SHELLS.lock().insert(pid, exited.clone());
+  let mut reap = Reap {
+    pgid: (pid != 0).then_some(pid),
+    exited: exited.clone(),
+  };
+  if pid != 0 {
+    SHELLS.lock().insert(pid, exited.clone());
+  }
   let (out, err) = (
     Arc::new(Mutex::new(Stream::default())),
     Arc::new(Mutex::new(Stream::default())),
@@ -187,20 +192,35 @@ pub async fn shell(command: &str, workdir: &Path, timeout: f64, cancel: Cancella
   tokio::pin!(streams);
   let wait = child.wait();
   tokio::pin!(wait);
-  let expiry = tokio::time::sleep(Duration::from_secs_f64(timeout / 1000.0));
-  tokio::pin!(expiry);
+  let expiry_timer = tokio::time::sleep(Duration::from_secs_f64(timeout / 1000.0));
+  tokio::pin!(expiry_timer);
   let drain = tokio::time::sleep(Duration::MAX / 4);
   tokio::pin!(drain);
   let kill = tokio::time::sleep(Duration::MAX / 4);
   tokio::pin!(kill);
-  let (mut timed_out, mut killed, mut closed, mut status) = (false, false, false, None);
+
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  enum Expiry {
+    Armed,
+    Terminating,
+    Killed,
+  }
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  enum Streams {
+    Open,
+    Closed,
+  }
+
+  let mut expiry = Expiry::Armed;
+  let mut streams_state = Streams::Open;
+  let mut status = None;
   loop {
-    let settled = closed && status.is_some();
-    if settled && (!timed_out || killed || !group(pid, &exited)) {
+    let settled = streams_state == Streams::Closed && status.is_some();
+    if settled && (expiry != Expiry::Terminating || !group(pid, &exited)) {
       break;
     }
     tokio::select! {
-      _ = &mut streams, if !closed => closed = true,
+      _ = &mut streams, if streams_state == Streams::Open => streams_state = Streams::Closed,
       got = &mut wait, if status.is_none() => {
         exited.store(true, Ordering::Relaxed);
         match got {
@@ -209,18 +229,20 @@ pub async fn shell(command: &str, workdir: &Path, timeout: f64, cancel: Cancella
         }
         drain.as_mut().reset(tokio::time::Instant::now() + GRACE);
       }
-      () = &mut drain, if status.is_some() && !closed => closed = true,
-      () = &mut expiry, if !timed_out => {
-        timed_out = true;
+      () = &mut drain, if status.is_some() && streams_state == Streams::Open => {
+        streams_state = Streams::Closed;
+      }
+      () = &mut expiry_timer, if expiry == Expiry::Armed => {
         if group(pid, &exited) {
+          expiry = Expiry::Terminating;
           signal(-pid, libc::SIGTERM);
           kill.as_mut().reset(tokio::time::Instant::now() + GRACE);
         } else {
-          killed = true;
+          expiry = Expiry::Killed;
         }
       }
-      () = &mut kill, if timed_out && !killed => {
-        killed = true;
+      () = &mut kill, if expiry == Expiry::Terminating => {
+        expiry = Expiry::Killed;
         if group(pid, &exited) {
           signal(-pid, libc::SIGKILL);
         }
@@ -230,7 +252,7 @@ pub async fn shell(command: &str, workdir: &Path, timeout: f64, cancel: Cancella
         if group(pid, &exited) {
           signal(-pid, libc::SIGKILL);
         }
-        reap.0 = 0;
+        reap.disarm();
         if status.is_none() {
           let _ = wait.await;
           exited.store(true, Ordering::Relaxed);
@@ -240,12 +262,12 @@ pub async fn shell(command: &str, workdir: &Path, timeout: f64, cancel: Cancella
     }
   }
   let status = status.expect("the loop ends once the shell exited");
-  reap.0 = 0;
+  reap.disarm();
   let take = |s: &Mutex<Stream>| std::mem::take(&mut *s.lock());
   Ok(Ran {
     out: take(&out),
     err: take(&err),
-    timed_out,
+    timed_out: expiry != Expiry::Armed,
     status,
   })
 }
@@ -272,13 +294,24 @@ fn bash(command: &str, workdir: &Path) -> tokio::process::Command {
 
 /// A command's process group, with whether its shell exited: killed, if
 /// still there, when its run is dropped before it ends (a program gave the
-/// call up), so nothing it started runs on; 0 once it ended.
-struct Reap(i32, Arc<AtomicBool>);
+/// call up), so nothing it started runs on; disarmed once it ended.
+struct Reap {
+  pgid: Option<i32>,
+  exited: Arc<AtomicBool>,
+}
+
+impl Reap {
+  fn disarm(&mut self) {
+    self.pgid = None;
+  }
+}
 
 impl Drop for Reap {
   fn drop(&mut self) {
-    if self.0 != 0 && group(self.0, &self.1) {
-      signal(-self.0, libc::SIGKILL);
+    if let Some(pgid) = self.pgid
+      && group(pgid, &self.exited)
+    {
+      signal(-pgid, libc::SIGKILL);
     }
   }
 }
@@ -579,7 +612,7 @@ fn not_read(shown: &str) -> String {
   format!("cannot modify \"{shown}\": file has not been read — read the file, then retry")
 }
 
-fn stale(why: String) -> String {
+fn stale(why: &str) -> String {
   format!("{why} — re-read the file, then retry")
 }
 
@@ -598,17 +631,16 @@ pub fn write(cwd: &Path, input: &Value) -> Result<String, String> {
   }
   match (seen(cwd, &t.key), &was) {
     (Some(Seen::Present(_)), None) => {
-      return Err(stale(format!("cannot write \"{}\": file no longer exists", t.shown)));
+      return Err(stale(&format!("cannot write \"{}\": file no longer exists", t.shown)));
     }
     (Some(Seen::Present(v)), Some(m)) if *v != version(m) => {
-      return Err(stale(format!(
+      return Err(stale(&format!(
         "cannot write \"{}\": file changed since it was read",
         t.shown
       )));
     }
-    (Some(Seen::Present(_)), Some(_)) => {}
+    (Some(Seen::Present(_)), Some(_)) | (_, None) => {}
     (_, Some(_)) => return Err(not_read(&t.shown)),
-    (_, None) => {}
   }
   if let Some(dir) = t.key.parent() {
     fs::create_dir_all(dir).map_err(|e| format!("cannot write \"{}\": {e}", t.shown))?;
@@ -644,7 +676,7 @@ pub fn edit(cwd: &Path, input: &Value) -> Result<String, String> {
     Some(Seen::Present(v)) => v,
   };
   let _lock = WRITING.lock();
-  let changed = || stale(format!("cannot edit \"{}\": file changed since it was read", t.shown));
+  let changed = || stale(&format!("cannot edit \"{}\": file changed since it was read", t.shown));
   let Some(meta) = probe(&t.key)? else {
     return Err(changed());
   };
@@ -709,7 +741,7 @@ fn replaced(raw: &str, old: &str, new: &str, all: bool, shown: &str) -> Result<S
 fn commit(t: &Target, content: &str, was: Option<&fs::Metadata>) -> Result<PathBuf, String> {
   let fail = |e: std::io::Error| format!("cannot write \"{}\": {e}", t.shown);
   let dir = t.key.parent().unwrap_or(Path::new("/"));
-  let name = t.key.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+  let name = t.key.file_name().map_or_default(|n| n.to_string_lossy());
   let temp = dir.join(format!(".{name}.{:016x}.tmp", rand::random::<u64>()));
   let written = (|| {
     let mut f = fs::OpenOptions::new()

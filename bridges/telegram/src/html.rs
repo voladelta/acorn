@@ -162,15 +162,29 @@ pub fn html(md: &str) -> String {
   out.trim_end().to_string()
 }
 
+fn escape_char(out: &mut String, ch: char) {
+  match ch {
+    '&' => out.push_str("&amp;"),
+    '<' => out.push_str("&lt;"),
+    '>' => out.push_str("&gt;"),
+    _ => out.push(ch),
+  }
+}
+
 fn escape(s: &str) -> String {
-  s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+  let mut out = String::with_capacity(s.len());
+  for ch in s.chars() {
+    escape_char(&mut out, ch);
+  }
+  out
 }
 
 /// A line's inline markup: `code`, **bold**, __bold__, *italic*, _italic_,
 /// ~~strike~~, [text](url).
 fn inline(s: &str) -> String {
+  const PAIRS: [(&[char], &str); 3] = [(&['*', '*'], "b"), (&['_', '_'], "b"), (&['~', '~'], "s")];
   let c: Vec<char> = s.chars().collect();
-  let mut out = String::new();
+  let mut out = String::with_capacity(s.len());
   let mut i = 0;
   let text = |a: usize, b: usize| c[a..b].iter().collect::<String>();
   let find = |from: usize, pat: &[char]| (from..c.len()).find(|&k| c[k..].starts_with(pat));
@@ -184,11 +198,10 @@ fn inline(s: &str) -> String {
       continue;
     }
     let mut paired = false;
-    for (mark, tag) in [("**", "b"), ("__", "b"), ("~~", "s")] {
-      let m: Vec<char> = mark.chars().collect();
-      if rest.starts_with(&m)
+    for (mark, tag) in PAIRS {
+      if rest.starts_with(mark)
         && c.get(i + 2).is_some_and(|ch| !ch.is_whitespace())
-        && let Some(end) = find(i + 2, &m).filter(|&e| e > i + 2)
+        && let Some(end) = find(i + 2, mark).filter(|&e| e > i + 2)
       {
         out.push_str(&format!("<{tag}>{}</{tag}>", inline(&text(i + 2, end))));
         i = end + 2;
@@ -226,7 +239,7 @@ fn inline(s: &str) -> String {
         continue;
       }
     }
-    out.push_str(&escape(&ch.to_string()));
+    escape_char(&mut out, ch);
     i += 1;
   }
   out

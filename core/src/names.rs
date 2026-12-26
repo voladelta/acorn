@@ -53,9 +53,7 @@ pub fn is_name(s: &str) -> bool {
 
 fn word(w: &str) -> String {
   let mut c = w.chars();
-  c.next()
-    .map(|f| f.to_uppercase().chain(c).collect())
-    .unwrap_or_default()
+  c.next().map_or_default(|f| f.to_uppercase().chain(c).collect())
 }
 
 #[cfg(all(test, feature = "engine"))]

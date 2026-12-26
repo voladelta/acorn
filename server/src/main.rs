@@ -55,15 +55,22 @@ const WAIT: Duration = Duration::from_secs(25);
 const COOKIE: &str = "acorn_token";
 
 /// The events said, numbered from 1: `[chat, event]` each, as JSON.
-#[derive(Default)]
 struct Log {
-  /// The number of the first kept.
+  /// The number of the first kept (invariant: always >= 1).
   first: u64,
   events: VecDeque<Arc<str>>,
   bytes: usize,
 }
 
 impl Log {
+  fn new() -> Log {
+    Log {
+      first: 1,
+      events: VecDeque::new(),
+      bytes: 0,
+    }
+  }
+
   fn last(&self) -> u64 {
     self.first + self.events.len() as u64 - 1
   }
@@ -163,10 +170,7 @@ async fn serve() {
     epoch: std::time::SystemTime::now()
       .duration_since(std::time::UNIX_EPOCH)
       .map_or(0, |d| d.as_nanos() as u64),
-    log: Arc::new(Mutex::new(Log {
-      first: 1,
-      ..Log::default()
-    })),
+    log: Arc::new(Mutex::new(Log::new())),
     tick,
     said: Arc::new(said),
     token: Arc::new(token()),
@@ -427,10 +431,7 @@ mod tests {
     let (said, tick) = watch::channel(0);
     Server {
       epoch,
-      log: Arc::new(Mutex::new(Log {
-        first: 1,
-        ..Log::default()
-      })),
+      log: Arc::new(Mutex::new(Log::new())),
       tick,
       said: Arc::new(said),
       token: Arc::new("0123456789abcdef0123456789abcdef".into()),
@@ -454,10 +455,7 @@ mod tests {
 
   #[test]
   fn log_evicts_by_count_and_bytes() {
-    let mut log = Log {
-      first: 1,
-      ..Log::default()
-    };
+    let mut log = Log::new();
     assert_eq!(log.last(), 0);
     assert_eq!(log.push_capped("aaaa".into(), 2, 100), 1);
     assert_eq!(log.push_capped("bbbb".into(), 2, 100), 2);

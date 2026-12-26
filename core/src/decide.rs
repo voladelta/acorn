@@ -318,14 +318,7 @@ pub fn sift(pieces: &[String], judged: &[Judged], keep: f64) -> Sifted {
 
 /// At most `max` bytes of `s`, cut at a character.
 fn cut(s: &str, max: usize) -> &str {
-  if s.len() <= max {
-    return s;
-  }
-  let mut at = max;
-  while !s.is_char_boundary(at) {
-    at -= 1;
-  }
-  &s[..at]
+  &s[..s.floor_char_boundary(max)]
 }
 
 #[cfg(test)]

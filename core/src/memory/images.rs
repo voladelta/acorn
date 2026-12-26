@@ -350,7 +350,7 @@ mod tests {
     let doc = media_add(dir.path(), b"%PDF-1.7\ndocument").unwrap();
     let mut mem = Memory::load(dir.path()).unwrap();
     let mut msg = Msg::new(Kind::User, "attachments");
-    msg.images = vec![video.clone(), pic.clone(), doc.clone(), broken];
+    msg.images = vec![video.clone(), pic, doc.clone(), broken];
     mem.push(vec![msg]).unwrap();
     let payload = mem.images(0);
     assert_eq!(

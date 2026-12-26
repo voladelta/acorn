@@ -108,12 +108,36 @@ pub async fn yielded(keys: &[&str], cancel: &CancellationToken) {
 // Pace
 // ====
 
+/// A model's in-flight concurrency limit: unlimited until the first rate limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Limit {
+  Unlimited,
+  Paced(f64),
+}
+
+impl Limit {
+  fn allows(self, in_flight: usize) -> bool {
+    match self {
+      Limit::Unlimited => true,
+      Limit::Paced(limit) => (in_flight as f64) < limit.floor(),
+    }
+  }
+}
+
+/// How a request's seat ended: dropped before an answer (`Aborted`),
+/// answered normally (`Ok`), or rate-limited (`Limited`).
+enum Landing {
+  Aborted,
+  Ok,
+  Limited,
+}
+
 /// A model's in-flight limit: requests in flight, its limit, the round of
 /// its last cut, those waiting (calls that don't yield, then those that
 /// do), when its requests started in the last second.
 struct Sem {
   in_flight: usize,
-  concurrency: f64,
+  limit: Limit,
   round: u64,
   wait: [VecDeque<oneshot::Sender<u64>>; 2],
   starts: VecDeque<Instant>,
@@ -133,7 +157,7 @@ impl Sem {
 
   /// Those waiting start, as the limit lets them.
   fn dispatch(&mut self) {
-    while (self.in_flight as f64) < self.concurrency.floor() {
+    while self.limit.allows(self.in_flight) {
       let Some(go) = self.wait[0].pop_front().or_else(|| self.wait[1].pop_front()) else {
         break;
       };
@@ -152,7 +176,7 @@ impl Sem {
 pub struct Seat {
   model: String,
   round: u64,
-  limited: Option<bool>,
+  landing: Landing,
 }
 
 impl Seat {
@@ -160,14 +184,14 @@ impl Seat {
     Seat {
       model: model.to_string(),
       round,
-      limited: None,
+      landing: Landing::Aborted,
     }
   }
 
   /// Its answer landed: limited, the limit is cut to CUT of what it saw
   /// (once a round); else it grows by RISE.
   pub fn land(mut self, limited: bool) {
-    self.limited = Some(limited);
+    self.landing = if limited { Landing::Limited } else { Landing::Ok };
   }
 }
 
@@ -176,27 +200,27 @@ impl Drop for Seat {
     let mut sems = SEMS.lock();
     let Some(sem) = sems.get_mut(&self.model) else { return };
     sem.in_flight = sem.in_flight.saturating_sub(1);
-    match self.limited {
-      Some(true) if self.round == sem.round => {
-        let first = sem.concurrency.is_infinite();
-        let base = if first {
-          (sem.starts.len() as f64).max(1.0)
-        } else {
-          sem.concurrency
+    match self.landing {
+      Landing::Limited if self.round == sem.round => {
+        let (first, base) = match sem.limit {
+          Limit::Unlimited => (true, (sem.starts.len() as f64).max(1.0)),
+          Limit::Paced(limit) => (false, limit),
         };
-        sem.concurrency = (base * CUT).max(MIN_CONCURRENCY);
+        let next = (base * CUT).max(MIN_CONCURRENCY);
+        sem.limit = Limit::Paced(next);
         sem.round += 1;
         if first {
-          eprintln!(
-            "{}: rate limited: paced at {:.1} requests in flight",
-            self.model, sem.concurrency
-          );
+          eprintln!("{}: rate limited: paced at {:.1} requests in flight", self.model, next);
         }
       }
-      Some(false) if sem.concurrency < MAX_CONCURRENCY => {
-        sem.concurrency = (sem.concurrency + RISE).min(MAX_CONCURRENCY);
+      Landing::Ok => {
+        if let Limit::Paced(limit) = sem.limit
+          && limit < MAX_CONCURRENCY
+        {
+          sem.limit = Limit::Paced((limit + RISE).min(MAX_CONCURRENCY));
+        }
       }
-      _ => {}
+      Landing::Limited | Landing::Aborted => {}
     }
     sem.dispatch();
   }
@@ -209,7 +233,7 @@ pub async fn fly(model: &str, yields: bool, cancel: &CancellationToken) -> Optio
     let mut sems = SEMS.lock();
     let sem = sems.entry(model.to_string()).or_insert_with(|| Sem {
       in_flight: 0,
-      concurrency: f64::INFINITY,
+      limit: Limit::Unlimited,
       round: 0,
       wait: [VecDeque::new(), VecDeque::new()],
       starts: VecDeque::new(),
@@ -217,7 +241,7 @@ pub async fn fly(model: &str, yields: bool, cancel: &CancellationToken) -> Optio
     if cancel.is_cancelled() {
       return None;
     }
-    if (sem.in_flight as f64) < sem.concurrency.floor() {
+    if sem.limit.allows(sem.in_flight) {
       sem.start();
       return Some(Seat::new(model, sem.round));
     }
@@ -269,8 +293,12 @@ mod tests {
     let model = "pace-test-cut";
     let go = CancellationToken::new();
     fly(model, false, &go).await.unwrap().land(true);
-    let limit = SEMS.lock()[model].concurrency;
-    assert_eq!(limit, MIN_CONCURRENCY, "a rate limit paces at one in flight");
+    let limit = SEMS.lock()[model].limit;
+    assert_eq!(
+      limit,
+      Limit::Paced(MIN_CONCURRENCY),
+      "a rate limit paces at one in flight"
+    );
     let cut = fly(model, false, &go).await.unwrap();
     let next = tokio::spawn(async move { fly(model, false, &CancellationToken::new()).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -281,7 +309,7 @@ mod tests {
       .expect("the cut seat's place goes to the next")
       .unwrap()
       .expect("a seat");
-    assert_eq!(SEMS.lock()[model].concurrency, limit, "a cut tells the limit nothing");
+    assert_eq!(SEMS.lock()[model].limit, limit, "a cut tells the limit nothing");
     drop(next);
     assert_eq!(in_flight(model), 0);
   }

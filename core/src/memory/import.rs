@@ -101,7 +101,9 @@ impl Memory {
     )?;
     tx.execute_batch("drop table temp.import_pages")?;
     tx.commit()?;
-    self.sides.extend((self.count..self.count + n as u64).map(|i| (i, 1)));
+    self
+      .sides
+      .extend((self.count..self.count + n as u64).map(|i| (i, super::Side::Import)));
     self.publish(n as u64);
     Ok(())
   }
