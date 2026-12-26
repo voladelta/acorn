@@ -10,7 +10,8 @@
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "skipLibCheck": true,
-    "types": ["vite/client"]
+    "types": ["vite/client"],
+    "plugins": [{ "name": "@tsrx/typescript-plugin" }]
   },
   "include": ["src"]
 }

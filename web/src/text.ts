@@ -172,17 +172,17 @@ export function linkNames(s: string): string {
   );
 }
 
-/** A text's runs: plain, or an agent's name (`[FireAnt]`). */
-export function nameRuns(s: string): { text: string; name?: string }[] {
-  const out: { text: string; name?: string }[] = [];
+/** A text's runs: plain, or an agent's name (`[FireAnt]`), each at its offset in the text. */
+export function nameRuns(s: string): { at: number; text: string; name?: string }[] {
+  const out: { at: number; text: string; name?: string }[] = [];
   let at = 0;
   for (const m of s.matchAll(/\[([^\]\n]*)\]/g)) {
     if (!isName(m[1])) continue;
-    if (m.index > at) out.push({ text: s.slice(at, m.index) });
-    out.push({ text: m[0], name: m[1] });
+    if (m.index > at) out.push({ at, text: s.slice(at, m.index) });
+    out.push({ at: m.index, text: m[0], name: m[1] });
     at = m.index + m[0].length;
   }
-  if (at < s.length || !out.length) out.push({ text: s.slice(at) });
+  if (at < s.length || !out.length) out.push({ at, text: s.slice(at) });
   return out;
 }
 

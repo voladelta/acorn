@@ -1,6 +1,6 @@
 import { createRoot } from 'octane';
 import './app.css';
-import { App } from './ui/App.tsx';
+import { App } from './ui/App.tsrx';
 
 // Dark when the system is.
 const dark = window.matchMedia('(prefers-color-scheme: dark)');
