@@ -337,7 +337,7 @@ fn the_dm_gets_what_the_assistant_says_and_buzzes_only_for_telegram() {
     dm("**Max:**\nIt holds.", false)
   );
   assert_eq!(
-    see(entry(Kind::Work, "[Scout]\nreport\n\nFull chat: zoom(\"Scout\")", None)),
+    see(entry(Kind::Work, "[Scout]\nreport\n\nFull chat: unfold(\"Scout\")", None)),
     None
   );
   // from the app: quoted, and the turn quiet

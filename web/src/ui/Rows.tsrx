@@ -1,6 +1,6 @@
 // Rows
 // ====
-// The chat as drawn (app/src/rows.rs): a block is a summary on the
+// The chat as drawn: a block is a summary on the
 // block's fill, its count of messages at its left (a click opens it into
 // its halves); an open block, its bar over its halves in a frame; the
 // user's words in a bubble at the right; a report framed, its agent's or
@@ -24,6 +24,7 @@ import { Tip } from './Tip.tsrx';
 
 /** Each tool's emoji; any other's is 🔧. */
 const GLYPHS: Record<string, string> = {
+  unfold: '🔍',
   zoom: '🔍',
   date: '📅',
   list_skills: '🧰',

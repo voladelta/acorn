@@ -106,7 +106,7 @@ pub enum Event {
     turn: u64,
   },
   /// The halves of a part opened.
-  Zoom {
+  Unfold {
     seg: Seg,
     parts: Vec<Seg>,
   },
@@ -165,7 +165,7 @@ pub enum Command {
   /// The app (again) shows this chat: tell it all anew.
   Attach,
   /// Open a part into its halves.
-  Zoom(Seg),
+  Unfold(Seg),
   /// The tree's roots.
   Root,
   /// An agent's log.

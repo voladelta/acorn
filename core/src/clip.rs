@@ -2,7 +2,7 @@
 //! ====
 //! CAP characters: the most text a model gets in one piece (Claude Code
 //! keeps a command's output to 30,000 too). Any text kept is never cut, but
-//! goes in pages (a message logged, a zoom, a web page). Offsets are in
+//! goes in pages (a message logged, an unfold, a web page). Offsets are in
 //! characters, never splitting one.
 
 pub const CAP: usize = 30_000;

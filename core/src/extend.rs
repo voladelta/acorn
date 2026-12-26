@@ -386,7 +386,7 @@ mod tests {
     let dir = tempfile::tempdir().unwrap();
     extend(dir.path(), "plugin", "loud", GOOD).unwrap();
     let specs = vec![crate::machine::spec(
-      "zoom",
+      "unfold",
       "Open a line. More words.",
       serde_json::json!({}),
       &[],
@@ -398,7 +398,7 @@ mod tests {
       &dir.path().join("w"),
       "",
     );
-    assert!(said.contains("- zoom: Open a line.\n"), "{said}");
+    assert!(said.contains("- unfold: Open a line.\n"), "{said}");
     assert!(
       said.contains("shout(s: string): string -- loud   [plugin loud]"),
       "{said}"

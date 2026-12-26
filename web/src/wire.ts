@@ -70,7 +70,7 @@ export interface Assistant {
 export type Event =
   | { Know: { whole: [number, Entry][]; nodes: [Seg, Node][] } }
   | { View: { parts: Seg[]; turn: number } }
-  | { Zoom: { seg: Seg; parts: Seg[] } }
+  | { Unfold: { seg: Seg; parts: Seg[] } }
   | { Root: { parts: Seg[] } }
   | { Entry: { agent: string | null; id: number | null; entry: Entry } }
   | { Delta: { agent: string | null; kind: Kind; text: string; fresh: boolean } }
@@ -85,7 +85,7 @@ export type Event =
 export type Command =
   | { Say: { text: string; images: string[] } }
   | 'Attach'
-  | { Zoom: Seg }
+  | { Unfold: Seg }
   | 'Root'
   | { Agent: string };
 

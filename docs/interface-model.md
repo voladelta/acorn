@@ -12,11 +12,11 @@ Status: built · Last updated: 2026-11-23
 - An assistant made before abouts shows its name alone.
 - `@Name` is the one word the box reads itself: alone, it opens your chat with that assistant (no call); in a message, the words go to the one you talk to, whose prompt reads `@Name` as "ask them". The box suggests names as you type `@`: ↑ and ↓ pick one, Return or Tab takes it (Return sends a word already a name), a click takes the one clicked, Esc closes the names for that word.
 - An assistant answering in a thread hears nothing of what only your chat has: no facts, pins, purges, asking or `@Name`.
-- An assistant remembers its threads in its chat with you: each turn sees each thread's latest 8 lines ("Your threads", after the agents at work), and `zoom("Acorn")` gives one whole. Talk to Max the day after he warned Acorn, and he knows.
+- An assistant remembers its threads in its chat with you: each turn sees each thread's latest 8 lines ("Your threads", after the agents at work), and `unfold("Acorn")` gives one whole. Talk to Max the day after he warned Acorn, and he knows.
 - "Hire" a named person who should stay ("hire a stylist called Marrie") makes an assistant; agents get tasks by `delegate`, so the user's word and the tool never collide.
 - One `import` tool finds, starts, pauses and resumes an import (its `do`).
 - An assistant made can be archived (off the sidebar, its files kept) and restored, by words: `archive_assistant`, `restore_assistant`.
-- When no block mentions what it needs, an assistant searches the messages' words (`search`) and opens the hits; how often zooms and searches find something is part of `usage`.
+- When no block mentions what it needs, an assistant searches the messages' words (`search`) and opens the hits; how often unfolds and searches find something is part of `usage`.
 - Purge needs no confirmation: it is held ten minutes, and `unpurge` takes it back.
 
 ## The principle
@@ -154,7 +154,7 @@ Most structural first. Symptom → cause → fix → on screen.
 | Act | Said to the assistant (tool) | By hand (looking only) |
 |---|---|---|
 | Interrupt, redirect, stop the turn | any message (barge-in) | – |
-| Look back in memory | `zoom`, `date`, `search` (the assistant's own) | – |
+| Look back in memory | `unfold`, `date`, `search` (the assistant's own) | – |
 | Work on the Mac and the web | `luau`; `list_skills`, `load_skill` | – |
 | Know itself / grow (skill, plugin) | `abilities`; `extend` (checked before installed, old one to the attic) | – |
 | Delegate to / message / fire an agent | `delegate`, `tell`, `fire` | – |

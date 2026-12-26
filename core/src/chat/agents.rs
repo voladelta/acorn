@@ -110,7 +110,7 @@ fn requested_model(given: &Value) -> Result<Model, Out> {
 /// An agent's report as logged: `[Name]` on its own line, its replies,
 /// and a line naming its whole chat (the model reads who sent it).
 pub fn report_text(name: &str, text: &str) -> String {
-  format!("[{name}]\n{text}\n\nFull chat: zoom(\"{name}\")")
+  format!("[{name}]\n{text}\n\nFull chat: unfold(\"{name}\")")
 }
 
 /// A caller's tools: Acorn's (`who` MAIN) or an agent's.
@@ -239,7 +239,7 @@ impl Engine {
   ) -> Out {
     let str = |k: &str| text(&input, k);
     match name {
-      "zoom" => self.zoom(&input),
+      "unfold" => self.unfold(&input),
       "date" => Out::ok(self.lock().mem.date(num(&input, "id", u64::MAX))),
       "search" => Out::ok(
         self
@@ -311,10 +311,10 @@ impl Engine {
 
   /// A line of the chat opened (a message whole, with its images), an
   /// agent's log, or a thread with another assistant.
-  fn zoom(&self, input: &Value) -> Out {
+  fn unfold(&self, input: &Value) -> Out {
     let at = num(input, "at", 0) as usize;
     if let Some(lines) = input["id"].as_str().and_then(|name| self.thread_lines(name)) {
-      self.lock().mem.look("zoom", 1);
+      self.lock().mem.look("unfold", 1);
       return Out::ok(clip::page(&lines, at));
     }
     let mut chat = self.lock();
@@ -322,7 +322,7 @@ impl Engine {
     match &input["id"] {
       Value::String(id) if names_agent(id) => {
         let log = chat.mem.agent_show(id);
-        chat.mem.look("zoom", usize::from(!log.starts_with("No agent ")));
+        chat.mem.look("unfold", usize::from(!log.starts_with("No agent ")));
         Out::ok(clip::page(&log, at))
       }
       id => {
@@ -330,7 +330,7 @@ impl Engine {
         let imgs = if n == 1 && at == 0 { chat.mem.images(id) } else { vec![] };
         Out {
           imgs,
-          ..Out::ok(chat.mem.zoom(id, n, at))
+          ..Out::ok(chat.mem.unfold(id, n, at))
         }
       }
     }
@@ -613,7 +613,7 @@ impl Engine {
   }
 
   /// Your threads, where other assistants asked you, as the user's chat
-  /// sees them: each one's latest lines, `zoom` giving one whole. None in
+  /// sees them: each one's latest lines, `unfold` giving one whole. None in
   /// a thread, or with none. Read before the chat is locked: a thread
   /// locks its asker's chat to answer, so the two never wait on each
   /// other.
@@ -633,7 +633,7 @@ impl Engine {
       })
       .collect();
     (!said.is_empty()).then(|| {
-            Block::new(format!("Your threads, where other assistants asked you for the user (each one's latest lines; its ids are the thread's, not this chat's; zoom(\"Name\") gives one whole):\n{}\n", said.join("\n")), false)
+            Block::new(format!("Your threads, where other assistants asked you for the user (each one's latest lines; its ids are the thread's, not this chat's; unfold(\"Name\") gives one whole):\n{}\n", said.join("\n")), false)
         })
   }
 

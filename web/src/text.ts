@@ -1,6 +1,6 @@
 // Text
 // ====
-// The little reading a message needs beyond Markdown (app/src/text.rs): a
+// The little reading a message needs beyond Markdown: a
 // tool's result as a file's lines (a read's as its lines, a unified diff
 // as its file and hunks, any other text as lines named "result"); a
 // summary's text with its marks dropped; agents' names (`[FireAnt]`) as

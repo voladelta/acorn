@@ -1,6 +1,6 @@
 // Store
 // =====
-// What every part of the window shares (app/src/lib.rs's `Ui`): the model
+// What every part of the window shares: the model
 // of the chat shown, the assistants, the one you talk to, the chat shown
 // (its chat with you, or a thread it asked in), the chats at work,
 // whether the sidebar shows, why the server can't be reached, the note

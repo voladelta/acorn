@@ -1,6 +1,6 @@
 // Acorn
 // =====
-// The window around the assistants' chats, in a browser (app/src/lib.rs):
+// The window around the assistants' chats, in a browser:
 // the sidebar (the assistants), a header (the sidebar's button, the
 // assistant's name and who it is, an import's progress, the server not
 // reached), the chat, and a footer (a note, what is pinned, today's cost, the

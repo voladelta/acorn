@@ -27,7 +27,7 @@
 //! slot (`nodes`), the views, the pins and what ran (`state`,
 //! written over), a full-text index of the messages' texts (`search`,
 //! FTS5), kept by triggers on `msgs`, so no write can leave it behind, and
-//! what each zoom and search found (`looks`: how many hits, when).
+//! what each unfold and search found (`looks`: how many hits, when).
 //! Pages `more` after the last that isn't are not in the chat. Memory
 //! holds only the views' nodes and those built above them; any other row
 //! is read as needed. Images are in docs/images/ by their hash.
@@ -81,7 +81,7 @@ const FIT: f64 = 1568.0;
 const IMAGE: usize = 1 << 20;
 const PIXELS: u64 = 1 << 28;
 
-pub const WAIT: &str = "(not summarized yet: zoom it)";
+pub const WAIT: &str = "(not summarized yet: unfold it)";
 /// A purged message's text.
 pub const PURGED: &str = "(purged)";
 const IMAGES: &str = "docs/images";
@@ -180,7 +180,7 @@ impl Part {
     Part::new(self.l + 1, self.i >> 1)
   }
 
-  /// Its zoom target, "id+n".
+  /// Its unfold target, "id+n".
   pub fn name(self) -> String {
     format!("{}+{}", self.span().0, self.n())
   }
@@ -880,7 +880,7 @@ impl Memory {
     }
   }
 
-  /// A zoom or search, logged with what it found (`looks`).
+  /// An unfold or search, logged with what it found (`looks`).
   pub fn look(&self, tool: &str, hits: usize) {
     let row = params![crate::now_ms(), tool, hits as i64];
     if let Err(err) = self.db.execute("insert into looks values (?, ?, ?)", row) {
@@ -932,7 +932,7 @@ impl Memory {
 // =======
 
 /// An agent's log, read within `most` bytes: past them, its oldest
-/// entries over NODE bytes are cut to their first NODE (zoom shows them
+/// entries over NODE bytes are cut to their first NODE (unfold shows them
 /// whole), but the first two (what it is, its task). They are cut by half
 /// of `most` at a time, so what a call caches of the log holds till the
 /// next half. Entries of NODE bytes or under always stay.

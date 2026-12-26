@@ -1,10 +1,10 @@
 // Call
 // ====
-// A tool call as people read it (app/src/call.rs). Logged as its tool's
-// name, a space and its input's JSON (`zoom {"id":6243,"n":1}`), it shows
+// A tool call as people read it. Logged as its tool's
+// name, a space and its input's JSON (`unfold {"id":6243,"n":1}`), it shows
 // as its emoji, its name in bold and a head, as its tool reads: a command
 // as itself; a file tool its path, read's lines after it, and write's
-// content and edit's replacement as a diff; zoom and date the message
+// content and edit's replacement as a diff; unfold and date the message
 // (`#6243`, a block `#6243+8`, an agent by name); delegate its tasks, tell
 // its name and text in a block. Any other call shows its name and short
 // values as arguments, over a block for each other value, keyed by its
@@ -39,7 +39,8 @@ export function reportRead(text: string): [string, string] | null {
   const name = rest.slice(0, close);
   if (!name || name.includes('\n')) return null;
   let body = rest.slice(close + 1).trim();
-  const k = body.lastIndexOf('Full chat: zoom("');
+  const ku = body.lastIndexOf('Full chat: unfold("');
+  const k = ku >= 0 ? ku : body.lastIndexOf('Full chat: zoom("');
   if (k >= 0 && body.slice(k).trimEnd().endsWith('")') && !body.slice(k).includes('\n')) {
     body = body.slice(0, k).trimEnd();
   }
@@ -86,6 +87,7 @@ function shown(name: string, x: Obj): [string, Code[]] {
       const p = str('file_path');
       return [p, diffBlock(p, str('old_string'), str('new_string'))];
     }
+    case 'unfold':
     case 'zoom': {
       const at = 'at' in x ? ` from char ${JSON.stringify(x.at)}` : '';
       return [msgShow(x.id, x.n) + at, []];
@@ -150,7 +152,7 @@ function textBlock(x: unknown): Code[] {
   return [{ k: '', x: x.endsWith('\n') ? x.slice(0, -1) : x }];
 }
 
-/** The message or block zoom and date name: `#6243`, `#6243+8` (n > 1),
+/** The message or block unfold and date name: `#6243`, `#6243+8` (n > 1),
  * an agent's name as is. */
 function msgShow(id: unknown, n: unknown): string {
   const many = typeof n === 'number' && Number.isInteger(n) && n > 1 ? `+${n}` : '';

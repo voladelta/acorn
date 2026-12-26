@@ -299,7 +299,7 @@ impl Engine {
         tokio::spawn(async move { me.say(text, images, via).await });
       }
       Command::Attach => self.attach(),
-      Command::Zoom(seg) => self.lock().zoom(seg),
+      Command::Unfold(seg) => self.lock().unfold(seg),
       Command::Root => self.lock().root(),
       Command::Agent(name) => self.lock().agent_page(&name),
     }

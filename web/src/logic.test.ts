@@ -1,4 +1,4 @@
-// The window's reading, as app/src's tests check it.
+// Tests for the web window's model, call parsing, and text helpers.
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -10,8 +10,8 @@ import type { Entry, Kind } from './wire.ts';
 const entry = (kind: Kind, text: string): Entry => ({ kind, text, date: '2026-10-26T10:00:00.000Z', images: [], spend: null });
 
 test('calls read as their tools', () => {
-  let c = parse('zoom {"id":6243,"n":8}');
-  assert.deepEqual([c.name, c.head], ['zoom', '#6243+8']);
+  let c = parse('unfold {"id":6243,"n":8}');
+  assert.deepEqual([c.name, c.head], ['unfold', '#6243+8']);
   assert.equal(parse('bash {"description":"List files","command":"ls -la"}').head, 'ls -la');
   c = parse('bash {"description":"Run tests","command":"cargo te');
   assert.deepEqual([c.name, c.head], ['bash', 'cargo te']);
@@ -24,6 +24,7 @@ test('calls read as their tools', () => {
   c = parse('luau {"description":"Count rows","code":"print(#rows)"}');
   assert.deepEqual([c.head, c.blocks[0].x], ['Count rows', 'print(#rows)']);
   assert.equal(parse('no call').name, '');
+  assert.deepEqual(reportRead('[RedAnt]\ndone\n\nFull chat: unfold("RedAnt")'), ['RedAnt', 'done']);
   assert.deepEqual(reportRead('[RedAnt]\ndone\n\nFull chat: zoom("RedAnt")'), ['RedAnt', 'done']);
 });
 
@@ -116,8 +117,8 @@ test('a chat resynced asks for all it shows', () => {
   const { m: n, cmds } = resync(m);
   assert.deepEqual(cmds, ['Attach', 'Root', { Agent: 'BlueOwl' }]);
   assert.deepEqual([...n.pages.keys()], ['BlueOwl'], 'pages not shown are asked for once shown');
-  const zoomed = resync(act(empty(), { t: 'open', seg: [0, 4] }).m).cmds;
-  assert.deepEqual(zoomed, ['Attach', { Zoom: [0, 4] }], 'an open block of many, its halves asked anew');
+  const unfolded = resync(act(empty(), { t: 'open', seg: [0, 4] }).m).cmds;
+  assert.deepEqual(unfolded, ['Attach', { Unfold: [0, 4] }], 'an open block of many, its halves asked anew');
 });
 
 test('what the view no longer shows is dropped', () => {

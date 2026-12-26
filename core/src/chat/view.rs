@@ -147,12 +147,12 @@ impl Chat {
   }
 
   /// A part opened into its halves.
-  pub(super) fn zoom(&mut self, (id, n): Seg) {
+  pub(super) fn unfold(&mut self, (id, n): Seg) {
     if n > 1 && self.mem.part(id, n).is_some() {
       let parts = vec![(id, n / 2), (id + n / 2, n / 2)];
       self.retell(&parts);
       self.teach(&parts);
-      self.all(Event::Zoom { seg: (id, n), parts });
+      self.all(Event::Unfold { seg: (id, n), parts });
     }
   }
 

@@ -3,7 +3,7 @@
 //! Each request a call of the chat makes is counted as it ends (`ai::Meter`):
 //! kept in chat.db, summed into the running turn's if it serves the turn,
 //! and today's total told. A turn ending puts
-//! its sum on its last message. What zooms and searches found (`looks`,
+//! its sum on its last message. What unfolds and searches found (`looks`,
 //! the memory's) is told beside, a day a line. Past the config's `budget`, today's spend
 //! of every chat together, archived ones too, no request goes (`ai::agent`).
 
@@ -83,7 +83,7 @@ struct Usage {
 
 /// Every chat's use, the last `days` days (here), as a model reads it: a
 /// line a day and kind, newest first, then their total; then a line a day
-/// of what zooms and searches found.
+/// of what unfolds and searches found.
 pub(super) fn told(days: i64) -> anyhow::Result<String> {
   let mut all = std::collections::BTreeMap::<(String, String), Spend>::new();
   let mut looks = std::collections::BTreeMap::<String, [i64; 4]>::new();
@@ -102,7 +102,7 @@ pub(super) fn told(days: i64) -> anyhow::Result<String> {
     Ok(())
   })?;
   let looked = looks.iter().rev().map(|(day, [found, lost, hit, missed])| {
-    format!("{day} memory: {found} zooms found, {lost} not; {hit} searches with hits, {missed} without")
+    format!("{day} memory: {found} unfolds found, {lost} not; {hit} searches with hits, {missed} without")
   });
   if all.is_empty() {
     return Ok(
@@ -305,14 +305,14 @@ impl Chat {
   }
 }
 
-/// The last `days` days' zooms and searches, by day (here): zooms that
+/// The last `days` days' unfolds and searches, by day (here): unfolds that
 /// found a line or message and that didn't, searches with hits and
 /// without.
 fn memory_looks(db: &Connection, from: i64) -> rusqlite::Result<Vec<(String, [i64; 4])>> {
   if !has(db, "looks")? {
     return Ok(Vec::new());
   }
-  let sql = "select date(at / 1000, 'unixepoch', 'localtime') day, sum(tool = 'zoom' and hits > 0), sum(tool = 'zoom' and hits = 0),
+  let sql = "select date(at / 1000, 'unixepoch', 'localtime') day, sum(tool in ('unfold', 'zoom') and hits > 0), sum(tool in ('unfold', 'zoom') and hits = 0),
             sum(tool = 'search' and hits > 0), sum(tool = 'search' and hits = 0) from looks where at >= ? group by day";
   db.prepare(sql).and_then(|mut q| {
     q.query_map([from], |r| {
@@ -396,7 +396,7 @@ mod tests {
         "{report}"
       );
       assert!(
-        report.contains("1 zooms found") && report.contains("1 searches with hits"),
+        report.contains("1 unfolds found") && report.contains("1 searches with hits"),
         "{report}"
       );
     };
@@ -410,7 +410,7 @@ mod tests {
       let scout = crate::assistant::find("Scout").unwrap();
       let ours = hub::thread(&me, &scout).unwrap();
       let theirs = hub::thread(&scout, &me).unwrap();
-      ours.lock().mem.look("zoom", 1);
+      ours.lock().mem.look("unfold", 1);
       theirs.lock().mem.look("search", 1);
       let at = crate::now_ms();
       for (engine, micros, at) in [

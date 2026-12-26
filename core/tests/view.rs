@@ -53,9 +53,9 @@ async fn what_is_asked_for_again_is_told_again() {
       ])
       .unwrap();
   }
-  let mut zoom = || {
+  let mut unfold = || {
     while heard.try_recv().is_ok() {}
-    engine.command(Command::Zoom((0, 2)));
+    engine.command(Command::Unfold((0, 2)));
     let (mut messages, mut summaries, mut opened) = (Vec::new(), Vec::new(), Vec::new());
     while let Ok((_, ev)) = heard.try_recv() {
       match ev {
@@ -63,14 +63,14 @@ async fn what_is_asked_for_again_is_told_again() {
           messages.extend(whole.into_iter().map(|(id, entry)| (id, entry.text)));
           summaries.extend(nodes.into_iter().map(|(seg, node)| (seg, node.text)));
         }
-        Event::Zoom { seg, parts } => opened.push((seg, parts)),
+        Event::Unfold { seg, parts } => opened.push((seg, parts)),
         _ => {}
       }
     }
     (messages, summaries, opened)
   };
   for _ in 0..2 {
-    let (messages, summaries, opened) = zoom();
+    let (messages, summaries, opened) = unfold();
     assert_eq!(
       messages,
       [(0, acorn_core::chat::HELLO.into()), (1, "a second message".into())]

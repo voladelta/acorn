@@ -1,7 +1,7 @@
 //! Views
 //! =====
 //! The chat's view and the compactions', fit to their bytes by merging
-//! the most due pairs, and what calls and zooms read of them.
+//! the most due pairs, and what calls and unfolds read of them.
 
 use super::*;
 use std::collections::BinaryHeap;
@@ -198,16 +198,16 @@ impl Memory {
 
   /// A message (n = 1) whole, a long one a page from `at`, its images on
   /// the first; else the two lines under id+n.
-  pub fn zoom(&mut self, id: u64, n: u64, at: usize) -> String {
+  pub fn unfold(&mut self, id: u64, n: u64, at: usize) -> String {
     let Some(part) = self.part(id, n) else {
-      self.look("zoom", 0);
+      self.look("unfold", 0);
       let roots: Vec<String> = roots(self.count).into_iter().map(Part::name).collect();
       return format!(
         "No line {id}+{n}: n is a power of 2, id a multiple of n. The tree's roots: {}.",
         roots.join(", ")
       );
     };
-    self.look("zoom", 1);
+    self.look("unfold", 1);
     match part.halves() {
       None => {
         let mut root = self.message(id).expect("a message of the chat");

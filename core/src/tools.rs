@@ -1,7 +1,7 @@
 //! Tools
 //! =====
 //! Acorn's prompts and tools. The user acts only by words, so whatever the
-//! app does, an assistant does by a tool. Everyone gets zoom, date and
+//! app does, an assistant does by a tool. Everyone gets unfold, date and
 //! search (OWN); an assistant delegates to, tells and fires agents (BOSS);
 //! in its chat with the user it also creates assistants and consults them
 //! (PEERS), keeps facts, pins messages and purges them or takes a purge
@@ -60,9 +60,9 @@ long for one message is split over several in a row. After the view come the
 pinned messages, if any: whole, however old.
 
 Tools:
-- zoom(id, n) opens line id+n into the two lines it was made from;
-- zoom(id, 1) gives message id whole, with its images
-- zoom(\"Name\") gives an agent's whole chat
+- unfold(id, n) opens line id+n into the two lines it was made from;
+- unfold(id, 1) gives message id whole, with its images
+- unfold(\"Name\") gives an agent's whole chat
 - date(id) gives the date and time of message id
 - search(query) finds the messages whose words match, newest first
 
@@ -73,10 +73,10 @@ at the end of this prompt: who they are, how their files are organized and how
 they want work done.
 
 The view is your memory, and its latest word on a thing is the truth. Whenever
-you need any information, first find its latest mention in the view and zoom
+you need any information, first find its latest mention in the view and unfold
 until you have it whole, before any other source, and before you act, guess or
 ask. When no line of the view mentions what you need, search the messages for a
-word or name you expect in it, then zoom the ids it gives. Summaries keep
+word or name you expect in it, then unfold the ids it gives. Summaries keep
 little of tool output, so
 say in your reply what you learned that will matter later.
 
@@ -227,14 +227,14 @@ A message not summarized yet shows as \"{wait}\".
 Latest messages may follow the view whole as id+0|kind: text. A text too long for
 one message is split over several in a row.
 
-Navigating: zoom(id, n) opens line id+n into the two lines of n/2
-messages it was made from; zoom(id, 1) gives message id in full, with
-the images its \"[image <file>]\" lines name. Zoom whenever a summary
+Navigating: unfold(id, n) opens line id+n into the two lines of n/2
+messages it was made from; unfold(id, 1) gives message id in full, with
+the images its \"[image <file>]\" lines name. Unfold whenever a summary
 only mentions something you need, such as what your last reply said, a
 decision, a past attempt or where a file is, before you act, guess or
 ask. When no line mentions what you need, search(query) the messages
-for a word or name you expect in it, then zoom the ids it gives. date(id)
-gives the date and time of message id. zoom(\"Name\") gives an agent's
+for a word or name you expect in it, then unfold the ids it gives. date(id)
+gives the date and time of message id. unfold(\"Name\") gives an agent's
 whole chat.
 
 {mac}
@@ -265,7 +265,7 @@ pub const MAIN: &str = "main";
 fn own() -> Vec<Spec> {
   vec![
     spec(
-      "zoom",
+      "unfold",
       "Open the line id+n of the view into the two lines of n/2 under it; n = 1 gives the message whole. With an agent's name as id, give that agent's whole chat; with an assistant's, your thread with them, where they asked you. A long text comes in pages from character at, saying where to go on.",
       json!({"id": {"type": ["integer", "string"]}, "n": {"type": "integer"}, "at": {"type": "integer"}}),
       &["id"],
@@ -278,7 +278,7 @@ fn own() -> Vec<Spec> {
     ),
     spec(
       "search",
-      "Search this chat's messages, word for word (summaries aside), for when no line of the view mentions what you need: up to n (10 by default) of those whose text matches, newest first, each as id|kind: the words around the hit. Then zoom(id, 1) to read one whole. query: words, all of which must match (a word* matches its prefix), \"an exact phrase\", OR between alternatives.",
+      "Search this chat's messages, word for word (summaries aside), for when no line of the view mentions what you need: up to n (10 by default) of those whose text matches, newest first, each as id|kind: the words around the hit. Then unfold(id, 1) to read one whole. query: words, all of which must match (a word* matches its prefix), \"an exact phrase\", OR between alternatives.",
       json!({"query": {"type": "string"}, "n": {"type": "integer"}}),
       &["query"],
     ),
@@ -402,7 +402,7 @@ fn home() -> Vec<Spec> {
     ),
     spec(
       "usage",
-      "What the user's calls cost, by day and kind, every assistant's chats and threads together, the last days (7 by default), then each day's zooms (found or not) and searches (with hits or without). Show the user a short table, in dollars.",
+      "What the user's calls cost, by day and kind, every assistant's chats and threads together, the last days (7 by default), then each day's unfolds (found or not) and searches (with hits or without). Show the user a short table, in dollars.",
       json!({"days": {"type": "integer"}}),
       &[],
     ),
@@ -449,7 +449,7 @@ fn keep() -> Vec<Spec> {
     ),
     spec(
       "purge",
-      "Erase a secret, when the user asks, as a password or key pasted in; no confirmation needed. Give text, the secret itself: every message holding it is erased (the user's, and each call or result that repeated it, the agents' too), and from then on it is written [purged] wherever it would be logged, this call too, so never search for it. Or give id, to erase one message: the message's id, or an agent's name with n the index of the message in that agent's chat (as zoom(\"Name\") shows it). Erased, no call sees its text or images again, and every summary made from it is written anew without it. unpurge takes back a message erased by its id for ten minutes, never one erased by a secret's text; then its old bytes are wiped from Acorn's files once the chat is idle.",
+      "Erase a secret, when the user asks, as a password or key pasted in; no confirmation needed. Give text, the secret itself: every message holding it is erased (the user's, and each call or result that repeated it, the agents' too), and from then on it is written [purged] wherever it would be logged, this call too, so never search for it. Or give id, to erase one message: the message's id, or an agent's name with n the index of the message in that agent's chat (as unfold(\"Name\") shows it). Erased, no call sees its text or images again, and every summary made from it is written anew without it. unpurge takes back a message erased by its id for ten minutes, never one erased by a secret's text; then its old bytes are wiped from Acorn's files once the chat is idle.",
       json!({"text": {"type": "string", "description": "The secret itself, 8 characters at least."}, "id": {"type": ["integer", "string"]}, "n": {"type": "integer"}}),
       &[],
     ),
@@ -462,7 +462,7 @@ fn keep() -> Vec<Spec> {
     spec(
       "pin",
       format!(
-        "Pin a message: from now on you read it whole after the view on every call, however old it grows, and so do the agents you delegate to; its summaries are made as ever. Pin what the work at hand must keep to, unasked, as soon as it is said (a finish line, a spec, a task's rules, a plan agreed on), and whatever the user asks you to pin. id: the message's id, as the view, the latest messages, zoom or search give it; none: the user's new message, if it is the only one. Its images are named, not shown: zoom(id, 1) shows them. The user sees what is pinned above the message box. The pinned texts hold {} bytes together at most: pin what must hold, not what is merely useful.",
+        "Pin a message: from now on you read it whole after the view on every call, however old it grows, and so do the agents you delegate to; its summaries are made as ever. Pin what the work at hand must keep to, unasked, as soon as it is said (a finish line, a spec, a task's rules, a plan agreed on), and whatever the user asks you to pin. id: the message's id, as the view, the latest messages, unfold or search give it; none: the user's new message, if it is the only one. Its images are named, not shown: unfold(id, 1) shows them. The user sees what is pinned above the message box. The pinned texts hold {} bytes together at most: pin what must hold, not what is merely useful.",
         memory::PINS
       ),
       json!({"id": {"type": "integer"}}),

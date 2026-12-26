@@ -1,7 +1,7 @@
 // Model
 // =====
-// What the window holds and draws of the chat, with no view of its own
-// (app/src/model.rs): `hear` takes the engine's events, `act` the
+// What the window holds and draws of the chat, with no view of its own:
+// `hear` takes the engine's events, `act` the
 // person's acts, and both answer the model anew and what to send back.
 // The main chat shows what its agent sees: the view's parts as blocks,
 // from the turn on each message whole and its thoughts, then what streams
@@ -171,7 +171,7 @@ export function act(m: Model, a: Act): Then {
     }
     case 'open':
       n = { ...m, open: new Map(m.open).set(key(a.seg), true) };
-      if (a.seg[1] > 1) cmds.push({ Zoom: a.seg });
+      if (a.seg[1] > 1) cmds.push({ Unfold: a.seg });
       break;
     case 'shut':
       n = { ...m, open: new Map(m.open).set(key(a.seg), false) };
@@ -250,7 +250,7 @@ export function resync(m: Model): Then {
   if (m.fold) cmds.push('Root');
   for (const [k, on] of m.open) {
     const [id, n] = k.split('+').map(Number);
-    if (on && n > 1) cmds.push({ Zoom: [id, n] });
+    if (on && n > 1) cmds.push({ Unfold: [id, n] });
   }
   const pages = new Map<string, Page>();
   const page = m.page === null ? undefined : m.pages.get(m.page);

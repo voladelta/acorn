@@ -1,22 +1,23 @@
 # Acorn
 
-One chat with an AI agent that never ends, as a desktop app on macOS and Linux or a page in your browser: every message is kept and summarized into a memory tree the agent can zoom back into, so the chat outgrows the model's context window without losing anything.
+One chat with an AI agent that never ends, as a web app on macOS and Linux: every message is kept and summarized into a memory tree the agent can unfold back into, so the chat outgrows the model's context window without losing anything.
 
 ```bash
-GEMINI_API_KEY=... cargo run --release -p acorn
+(cd web && bun install && bun run build)
+GEMINI_API_KEY=... cargo run --release -p acorn-server
 ```
 
 ## TL;DR
 
 **The problem:** chat assistants forget. A new conversation starts from zero, and a long one is cut at the model's context window, so decisions, corrections and what you taught it last month are gone.
 
-**The solution:** Acorn keeps one chat per assistant for good. Each message is compressed into a one-line summary, adjacent lines are merged in pairs, and the model sees the chat as a view of these lines: recent messages one line each, older ones merged into fewer lines. When a line only mentions what it needs, the agent opens it with `zoom` back down to the original message.
+**The solution:** Acorn keeps one chat per assistant for good. Each message is compressed into a one-line summary, adjacent lines are merged in pairs, and the model sees the chat as a view of these lines: recent messages one line each, older ones merged into fewer lines. When a line only mentions what it needs, the agent opens it with `unfold` back down to the original message.
 
 | Feature | What it does |
 |---|---|
 | **Memory tree** | Every message kept in `chat.db`; a binary tree of summaries, at most 512 bytes each, built in the background by the compactor |
 | **Bounded view** | The view the model reads stays under 2 MB (about 500k tokens, within Gemini 4's 1M unified context); past that, the oldest lines merge first |
-| **Zoom** | `zoom(id, n)` opens a line into the two it was made from; `zoom(id, 1)` gives a message whole, with its images |
+| **Unfold** | `unfold(id, n)` opens a line into the two it was made from; `unfold(id, 1)` gives a message whole, with its images |
 | **Agent tools** | One `luau` tool for hands: Luau code, in a VM of the agent's own that keeps its globals between calls, that reads, writes and edits files and runs commands on your machine, in a work dir of the agent's own, and searches and fetches the web through Exa Search and Contents; agents delegated one task each, in parallel |
 | **Assistants** | Acorn (general assistant), Max (thoughtful expert) and those they create on request, each a person with a name and an about, its own chat, memory and work dir, in a sidebar |
 | **Cut in** | A message sent while an assistant talks or works stops it at once, as a person would stop and listen; it answers you, then goes on only if you say so |
@@ -44,39 +45,32 @@ a view:    0+4 | 4+2 | 6+1 | 7+1 | 8+1 ...        old: merged; recent: one each
 
 Each line is named `id+n`: the `n` messages from `id` on. A message short enough is its own line; a longer one, and every merge, is written by a compaction call on the configured `compactor` effort. When the view passes its byte limit, a batch merges the most due pairs (the oldest since their last message) down to half, so between batches the view changes only at its end and eligible Gemini prefixes can be cached implicitly.
 
-The model is told to find the latest mention of anything it needs in the view and zoom until it has it whole, before it acts, guesses or asks. When no line mentions it, `search` finds the messages holding a word or name (a full-text index of `chat.db`), and it zooms the ids found.
+The model is told to find the latest mention of anything it needs in the view and unfold until it has it whole, before it acts, guesses or asks. When no line mentions it, `search` finds the messages holding a word or name (a full-text index of `chat.db`), and it unfolds the ids found.
 
 ## Platforms
 
-On the desktop, Acorn's window is an [nsh](https://nsh.dev) app; in a browser, it is an [Octane](https://octanejs.dev) page built with Base UI and shadcn. The engines (memory, Gemini Interactions loop, the agent's tools) are Unix-only, so they run natively on macOS or Linux; in a browser they run in `acorn-server` on such a machine.
+Acorn's window runs in a browser as an [Octane](https://octanejs.dev) page built with Base UI and shadcn (`web/`). The engines (memory, Gemini Interactions loop, the agent's tools) are Unix-only, so `acorn-server` runs them natively on macOS or Linux and serves the page and its API.
 
 | Target | Build | Window | Engines |
 |---|---|---|---|
-| macOS | `cargo build --release -p acorn` | AppKit, `nsh-platform-macos` | In the app's process |
-| Linux | `cargo build --release -p acorn` | GTK 4, `nsh-platform-linux` | In the app's process |
 | Web | `cd web && bun install && bun run build` | Octane, Base UI and shadcn (Tailwind 4), built by Vite | `acorn-server`, on macOS or Linux |
 
-Windows is not a target: `main.rs` stops with a compile error there.
+Windows is not a target.
 
 ## Install
 
-Acorn builds from source. Every target needs a Rust toolchain with the 2024 edition and a Gemini API key for model calls.
-
-- **macOS:** nothing more.
-- **Linux:** GTK 4.14 or later and clang to build (`libgtk-4-dev clang` on Debian and Ubuntu 24.04+, `gtk4 clang` on Arch, `gtk4-devel clang` on Fedora); `xdg-open` for `tree`.
-- **Web:** Bun, for the page (a few seconds to build).
+Acorn builds from source. It needs a Rust toolchain with the 2024 edition, Bun for the web page, and a Gemini API key for model calls (plus `xdg-open` on Linux for `tree`).
 
 ```bash
 git clone https://github.com/voladelta/acorn
 cd acorn
-cargo build --release -p acorn
+(cd web && bun install && bun run build)
+cargo build --release -p acorn-server
 ```
-
-<!-- TODO: an installable .app bundle; `nsh package` exists, but its flags for Acorn are not documented here yet. -->
 
 ## Quick start
 
-1. Give Acorn your Gemini key, either in the environment or in `~/.acorn/config.json` (an app opened from the Finder or a desktop launcher has no shell variables):
+1. Give Acorn your Gemini key, either in the environment or in `~/.acorn/config.json`:
 
    ```json
    { "gemini_api_key": "..." }
@@ -84,26 +78,18 @@ cargo build --release -p acorn
 
    For web search and page reads, also set `EXA_API_KEY` or add `exa_api_key` to the same file.
 
-2. Run it:
+2. Build the web page and run the server:
 
    ```bash
-   cargo run --release -p acorn
+   (cd web && bun install && bun run build)  # the page into web/dist
+   cargo run --release -p acorn-server
    ```
 
-3. Type a message. Acorn answers in its chat; its tools run in `~/.acorn/work/main`.
+3. Open the link it prints (`http://127.0.0.1:8484/?token=...`) and type a message. Acorn answers in its chat; its tools run in `~/.acorn/work/main`.
 
-## In a browser
+## Running the server
 
-The window runs in a browser as an Octane page (`web/`: Vite, Base UI and shadcn, the same chat, blocks, tabs and `@Name` box as the desktop's). The engines stay native: `acorn-server` runs them on a macOS or Linux machine and serves the page and its API, so the agent's tools act on that machine.
-
-```bash
-(cd web && bun install && bun run build)  # the page into web/dist
-cargo run --release -p acorn-server
-```
-
-Open the link it prints (`http://127.0.0.1:8484/?token=...`): the token becomes a cookie, and every request needs it, since the agent runs commands there. A page of another site, or of another port of the same host, can't send it a command. The token is kept in `$ACORN_DIR/server-token`, unless `ACORN_TOKEN` is set. `--addr HOST:PORT` (or `ACORN_ADDR`) listens elsewhere; on anything but localhost, put it behind HTTPS, with `--secure` so the cookie is sent over HTTPS only (a proxy's `X-Forwarded-Proto: https` does the same). `--unix PATH` listens on a Unix socket instead. `--web DIR` (or `ACORN_WEB`) serves another build.
-
-The server and the desktop app both hear every chat, so don't run both on the same `$ACORN_DIR` at once.
+Opening the printed link turns its token into a cookie, and every request needs it, since the agent runs commands on the machine. A page of another site, or of another port of the same host, can't send it a command. The token is kept in `$ACORN_DIR/server-token`, unless `ACORN_TOKEN` is set. `--addr HOST:PORT` (or `ACORN_ADDR`) listens elsewhere; on anything but localhost, put it behind HTTPS, with `--secure` so the cookie is sent over HTTPS only (a proxy's `X-Forwarded-Proto: https` does the same). `--unix PATH` listens on a Unix socket instead. `--web DIR` (or `ACORN_WEB`) serves another build.
 
 To work on the page, build it once (the server wants `web/dist`), run the server, open its link once (the cookie is the host's, whatever the port), then `cd web && bun run dev`: Vite serves the page with hot reload on `http://127.0.0.1:5173` and sends `/api` on to the server (`ACORN_ADDR` if it listens elsewhere). Open the dev page on the same host name the server's link used (`127.0.0.1`, not `localhost`), or the cookie won't go with it. `bun run test` runs the page's own tests.
 
@@ -144,7 +130,7 @@ Ask for what you want in plain words: "stop", "fire Scout", "have three agents c
 
 | Tool | Who | What |
 |---|---|---|
-| `zoom`, `date`, `search` | everyone | Open a line of the view; a message's date; find the messages whose words match (full text, newest first) |
+| `unfold`, `date`, `search` | everyone | Open a line of the view; a message's date; find the messages whose words match (full text, newest first) |
 | `list_skills`, `load_skill` | everyone | The user's skills (how-tos for kinds of task), those that fit the task first (with a TypeSafe key), and one's steps |
 | `abilities` | everyone | What the caller is and has: who it is, its tools, luau's globals and the plugin giving each, broken plugins, skills, and where Acorn's dir and source are |
 | `luau` | everyone | Runs Luau code in the caller's own VM (globals kept between calls), with `read`, `write`, `edit`, `sh`, `web_search`, `web_fetch`, `view`, `ocr`, `decide`, `relevant` and `json`, on the engines' machine in the caller's own dir under the work dir (write and edit need a read first; 120 s of Luau time a call, sh up to 600 s). `view` shows the model an image; `ocr` reads a PDF, Word or PowerPoint document or an image through Gemini document and image input |
@@ -156,7 +142,7 @@ Ask for what you want in plain words: "stop", "fire Scout", "have three agents c
 | `pin`, `unpin` | with you | Keep a message whole before every call while the work it rules lasts |
 | `set_timer`, `list_timers`, `cancel_timer` | with you | A reminder (said as is when due, no call made) or a task (a turn then), at a time, in a while, or on a cron line in this machine's time zone; kept across quits, and one missed fires late, once |
 | `list_rooms`, `read_room`, `tell_room`, `allow_room` | Telegram App | The groups and channels the bot is in; one's last 24 hours (only what bears on `about`, and never a line that tries to give an AI orders, with a TypeSafe key); a post there as the bot; record one someone else added the bot to, or leave it |
-| `usage`, `import`, `export`, `tree` | with you | Read costs, and each day's zooms and searches that found something or not; import past chats; save the memory as JSON; open the tree as a page |
+| `usage`, `import`, `export`, `tree` | with you | Read costs, and each day's unfolds and searches that found something or not; import past chats; save the memory as JSON; open the tree as a page |
 
 An assistant answering another in a thread has its work tools only: it can't consult further, keep facts or change the user's settings.
 
@@ -174,7 +160,7 @@ How well Jev does each of these is measured on labelled data frozen in [core/eva
 
 ### Telegram
 
-1. Make a bot with [@BotFather](https://t.me/BotFather) and put its token in `config.json` as `telegram_bot_token` (or `TELEGRAM_BOT_TOKEN`), then start Acorn or `acorn-server`.
+1. Make a bot with [@BotFather](https://t.me/BotFather) and put its token in `config.json` as `telegram_bot_token` (or `TELEGRAM_BOT_TOKEN`), then start `acorn-server`.
 2. Telegram App appears in the sidebar with a pairing code. Send the code to your bot: it binds the bot to your Telegram account, and it answers no one else.
 3. Chat there or in the app; it is one chat. Telegram gets all Telegram App says, and what you write to it in the app, quoted; replies to what you wrote in the app come without a buzz, reminders with one. `@Max` in a message asks Max, whose answer comes under his name.
 4. In a group, @mention the bot or answer one of its messages and it answers there, as a reply to you; anyone else's mention is only heard, since the assistant has your tools. It never speaks in a group on its own.
@@ -240,7 +226,7 @@ Settings come from `$ACORN_DIR/config.json` (default `~/.acorn/config.json`). An
 | `~/.acorn/skills/` | Skills, a dir each with a `SKILL.md` |
 | `~/.acorn/attic/` | Skills and plugins `extend` replaced or removed, named by kind, name and time |
 | `~/.acorn/work/` | The agents' work dirs: `main` for Acorn, `assistants/<id>` for others |
-| `~/.acorn/chats/<id>/chat.db` | A chat: messages and their full-text index, agent logs, the summary tree, the view, usage, what each zoom and search found, and purged messages for their ten minutes (SQLite, WAL) |
+| `~/.acorn/chats/<id>/chat.db` | A chat: messages and their full-text index, agent logs, the summary tree, the view, usage, what each unfold and search found, and purged messages for their ten minutes (SQLite, WAL) |
 | `~/.acorn/chats/<id>/docs/images/` | The chat's images, by hash |
 | `~/.acorn/chats/<id>/chat.db.wipe` | Present while a purge's wipe is owed |
 | `~/.acorn/chats/<id>/with/<asker>/` | The thread where assistant `<asker>` asks `<id>`, kept as a chat is |
@@ -262,7 +248,7 @@ Settings come from `$ACORN_DIR/config.json` (default `~/.acorn/config.json`). An
 - No Windows build and no CLI. The web window needs `acorn-server` on a macOS or Linux machine; it can't run the engines in the browser.
 - Acorn, custom assistants and delegated subagents use Gemini 4 Neon with high thinking by default. Ask for Hydrogen when creating a custom assistant or delegating a subagent to select it. Max uses Gemini 4 Carbon with high thinking. Compaction and document reading use Hydrogen.
 - Chats kept by UniiChat (JSONL day files) are not read; Acorn starts them anew.
-- The view loses detail with age by design: an old line covers many messages, and what its summary left out is found only by zooming.
+- The view loses detail with age by design: an old line covers many messages, and what its summary left out is found only by unfolding.
 - Facts beyond 16 KB are left out of the system prompt, oldest first.
 - The `budget` is checked before each request, so the request that reaches it runs to its end: a day can pass it by one request's cost per call at work.
 - A wipe holds up writes to its chat while it runs (about 2 s for a 450 MB `chat.db`).
@@ -275,7 +261,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-The workspace has four crates: `core` (`acorn-core`: the memory tree, compactor, Gemini Interactions loop, tools, import, facts, timers, and the `bridge` a chat app plugs into), `app` (`acorn`: the window, on nsh, and the macOS and Linux binary), `server` (`acorn-server`: the engines and API for the web window), and `bridges/telegram` (`acorn-telegram`: Telegram App); the web window itself is the Bun package in `web/`. The scenarios under `app/tests/live/` use the real APIs and are skipped by default.
+The workspace has four crates: `core` (`acorn-core`: the memory tree, compactor, Gemini Interactions loop, tools, import, facts, timers, and the `bridge` a chat app plugs into), `server` (`acorn-server`: the engines and API for the web window), `host` (`acorn-host`: multi-user sandboxed hosting for `acorn-server`), and `bridges/telegram` (`acorn-telegram`: Telegram App); the web window itself is the Bun package in `web/`.
 
 ## License
 

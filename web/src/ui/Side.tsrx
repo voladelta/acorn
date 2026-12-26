@@ -1,4 +1,4 @@
-// The sidebar (app/src/side.rs): on desktop (md+), a borderless paper
+// The sidebar: on desktop (md+), a borderless paper
 // sidebar listing the assistants (Acorn, Max, then those they created,
 // oldest first), each with its tooltip; ⌘B (or the button atop it) hides
 // it. On mobile (<md), assistants live in the centered header switcher

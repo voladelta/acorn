@@ -1,4 +1,4 @@
-// The message box (app/src/lib.rs's composer): Return sends (Shift+Return
+// The message box: Return sends (Shift+Return
 // a new line); images, videos, sounds and PDFs come by the attach button,
 // a paste or a drop. Sent while the assistant works, a message cuts in.
 // An `@` word being typed shows the other assistants it may name, over the
