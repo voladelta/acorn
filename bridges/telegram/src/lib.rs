@@ -600,14 +600,15 @@ fn who(msg: &Value) -> String {
 
 impl Bridge for Tg {
   fn assistant(&self) -> Assistant {
+    let cfg = config::get();
     Assistant {
       id: ID.into(),
       name: "Telegram App".into(),
       about: ABOUT.into(),
       instructions: WAY.into(),
       welcome: HELLO.into(),
-      effort: config::get().pick,
-      model: Default::default(),
+      effort: cfg.llm_reasoning_effort,
+      model: cfg.llm_model.clone(),
       archived: false,
     }
   }

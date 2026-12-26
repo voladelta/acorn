@@ -313,10 +313,11 @@ fn interrupted_message_and_agent_log() {
 
   // an agent's log
   use acorn_core::model::Model;
-  let name = mem.agent_new(Some(Effort::Low), Model::Hydrogen).unwrap();
+  let pro = Model::new("deepseek-v4-pro");
+  let name = mem.agent_new(Some(Effort::Low), pro.clone()).unwrap();
   drop(mem);
   let mut mem = Memory::load(&dir).unwrap();
-  assert_eq!(mem.agent_settings(&name), (Some(Effort::Low), Model::Hydrogen));
+  assert_eq!(mem.agent_settings(&name), (Some(Effort::Low), pro));
   mem.agent_push(&name, Kind::Note, "subagent").unwrap();
   mem
     .agent_push(&name, Kind::Echo, &format!("cat .env: {SECRET}"))
@@ -346,7 +347,7 @@ fn legacy_agent_schema_and_view_lines() {
     .unwrap();
   let was = Memory::load(&old).unwrap();
   assert!(was.agent("Ann").is_some());
-  assert_eq!(was.agent_settings("Ann"), (None, acorn_core::model::Model::Neon));
+  assert_eq!(was.agent_settings("Ann"), (None, acorn_core::model::Model::default()));
 
   // a view's last lines: messages not summarized yet as their kind and text
   let mut thread = Memory::load(&home.path().join("chats/max/with/main")).unwrap();

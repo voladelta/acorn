@@ -1,7 +1,13 @@
-//! Standard Gemini API rates. Costs are recorded in micro-USD.
+//! Model API rates. Costs are recorded in micro-USD.
+//!
+//! DeepSeek models follow DeepSeek's published peak/off-peak rates; other
+//! Responses API providers record token counts with zero estimated USD cost.
 
 use crate::model::Model;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
+
+/// DeepSeek OCR API list price: $0.225 per 1,000 pages = 225 micro-USD/page.
+pub const OCR_PAGE_MICROS: u64 = 225;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Usage {
@@ -11,17 +17,36 @@ pub struct Usage {
   pub output: u64,
 }
 
+/// DeepSeek peak hours: 01:00–04:00 and 06:00–10:00 UTC, Monday–Friday.
+fn deepseek_peak(at: DateTime<Utc>) -> bool {
+  let weekday = !matches!(at.weekday(), Weekday::Sat | Weekday::Sun);
+  let hour = at.hour();
+  weekday && ((1..4).contains(&hour) || (6..10).contains(&hour))
+}
+
 /// Rate in milli-USD per million tokens: new input, cached input, output.
-fn rate(model: Model, at: DateTime<Utc>) -> (u64, u64, u64) {
-  match model {
-    Model::Neon => (3_000, 150, 15_000),
-    Model::Carbon if at.date_naive() < chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap() => (2_000, 100, 10_000),
-    Model::Carbon => (4_000, 200, 20_000),
-    Model::Hydrogen => (1_500, 75, 7_500),
+fn rate(model: &Model, at: DateTime<Utc>) -> (u64, u64, u64) {
+  let peak = deepseek_peak(at);
+  match model.name() {
+    "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-flash-vision-exp" => {
+      if peak {
+        (300, 6, 1_200)
+      } else {
+        (150, 3, 600)
+      }
+    }
+    "deepseek-v4-pro" => {
+      if peak {
+        (1_320, 44, 3_960)
+      } else {
+        (660, 22, 1_980)
+      }
+    }
+    _ => (0, 0, 0),
   }
 }
 
-pub fn cost(model: Model, usage: Usage, at: DateTime<Utc>) -> u64 {
+pub fn cost(model: &Model, usage: Usage, at: DateTime<Utc>) -> u64 {
   let (input, cached, output) = rate(model, at);
   let total = (u128::from(usage.input) + u128::from(usage.write)) * u128::from(input)
     + u128::from(usage.read) * u128::from(cached)
@@ -34,18 +59,27 @@ mod tests {
   use super::*;
 
   #[test]
-  fn standard_rates_vary_by_model_and_apply_the_carbon_price_change() {
-    let nov = "2026-11-30T23:59:59Z".parse().unwrap();
-    let dec = "2026-12-01T00:00:00Z".parse().unwrap();
+  fn deepseek_rates_apply_peak_and_off_peak_windows() {
+    // Wednesday 02:00 UTC: peak
+    let peak = "2026-12-23T02:00:00Z".parse().unwrap();
+    // Wednesday 12:00 UTC: off-peak
+    let off = "2026-12-23T12:00:00Z".parse().unwrap();
+    // Saturday 02:00 UTC: off-peak (weekend)
+    let weekend = "2026-12-26T02:00:00Z".parse().unwrap();
     let usage = Usage {
       input: 1_000_000,
       read: 1_000_000,
       output: 1_000_000,
       ..Usage::default()
     };
-    assert_eq!(cost(Model::Neon, usage, nov), 18_150_000);
-    assert_eq!(cost(Model::Hydrogen, usage, nov), 9_075_000);
-    assert_eq!(cost(Model::Carbon, usage, nov), 12_100_000);
-    assert_eq!(cost(Model::Carbon, usage, dec), 24_200_000);
+    let flash = Model::default();
+    let pro = Model::new("deepseek-v4-pro");
+    let other = Model::new("gpt-5.4");
+    assert_eq!(cost(&flash, usage, peak), 1_506_000);
+    assert_eq!(cost(&flash, usage, off), 753_000);
+    assert_eq!(cost(&flash, usage, weekend), 753_000);
+    assert_eq!(cost(&pro, usage, peak), 5_324_000);
+    assert_eq!(cost(&pro, usage, off), 2_662_000);
+    assert_eq!(cost(&other, usage, peak), 0);
   }
 }

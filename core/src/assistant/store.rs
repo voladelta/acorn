@@ -15,14 +15,15 @@ static FILING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 impl Assistant {
   pub fn acorn() -> Assistant {
+    let cfg = config::get();
     Assistant {
-      id: config::get().chat.clone(),
+      id: cfg.chat.clone(),
       name: "Acorn".into(),
       about: "General assistant".into(),
       instructions: String::new(),
       welcome: crate::chat::HELLO.into(),
-      effort: config::get().pick,
-      model: Model::Neon,
+      effort: cfg.llm_reasoning_effort,
+      model: cfg.llm_model.clone(),
       archived: false,
     }
   }

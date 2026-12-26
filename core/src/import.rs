@@ -10,8 +10,7 @@
 //! messages.
 //!
 //! The estimate is the run's plan (`guess`): each node whose source is
-//! over NODE takes a call. The estimate reprices the historical
-//! compaction model for Gemini Hydrogen. It is shown, never a cap.
+//! over NODE takes a call. It is shown, never a cap.
 
 use crate::Kind;
 use crate::clip;
@@ -29,8 +28,8 @@ const LINE: usize = 480;
 /// `byte` a doubling of its source past NODE, `depth` a summary under it
 /// (its own too); fit on 5,617 compaction calls of real imports.
 const PRICE: (f64, f64, f64) = (187.0, 735.0, 628.0);
-/// Approximate repricing by the output rate ($7.50 vs $0.60 per million).
-const HYDROGEN_PRICE_FACTOR: f64 = 12.5;
+/// Historical repricing factor used for rough import estimates.
+const PRICE_FACTOR: f64 = 12.5;
 
 /// Where each app's website gives its export, a zip it emails.
 pub const EXPORTS: [(&str, &str); 2] = [
@@ -526,7 +525,7 @@ fn node_usd(node: Node) -> u64 {
   }
   let (base, byte, depth) = PRICE;
   let historical = base + byte * (node.bytes as f64 / NODE as f64).log2() + depth * (node.depth + 1) as f64;
-  (historical * HYDROGEN_PRICE_FACTOR).round() as u64
+  (historical * PRICE_FACTOR).round() as u64
 }
 
 /// A node's line: its source if it fits, else a summary one deeper.

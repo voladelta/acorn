@@ -4,10 +4,11 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The stored thinking preferences, mapped to the selected model.
+/// The reasoning effort sent to the Responses API provider.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
+  None,
   Low,
   Medium,
   #[default]
@@ -15,11 +16,18 @@ pub enum Effort {
   Max,
 }
 
-pub const EFFORTS: [Effort; 4] = [Effort::Low, Effort::Medium, Effort::High, Effort::Max];
+pub const EFFORTS: [Effort; 5] = [
+  Effort::None,
+  Effort::Low,
+  Effort::Medium,
+  Effort::High,
+  Effort::Max,
+];
 
 impl Effort {
   pub const fn as_str(self) -> &'static str {
     match self {
+      Effort::None => "none",
       Effort::Low => "low",
       Effort::Medium => "medium",
       Effort::High => "high",

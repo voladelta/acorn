@@ -1,50 +1,49 @@
+//! Model
+//! =====
+//! The model id sent to the configured Responses API provider (default:
+//! DeepSeek's `deepseek-flash`).
+
 use crate::effort::Effort;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Model {
-  #[default]
-  #[serde(rename = "gemini-4-neon")]
-  Neon,
-  #[serde(rename = "gemini-4-carbon")]
-  Carbon,
-  #[serde(rename = "gemini-4-hydrogen")]
-  Hydrogen,
+pub const DEFAULT: &str = "deepseek-flash";
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Model(String);
+
+impl Default for Model {
+  fn default() -> Self {
+    Self(DEFAULT.into())
+  }
+}
+
+impl fmt::Display for Model {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.0)
+  }
 }
 
 impl Model {
-  pub const fn name(self) -> &'static str {
-    match self {
-      Self::Neon => "gemini-4-neon",
-      Self::Carbon => "gemini-4-carbon",
-      Self::Hydrogen => "gemini-4-hydrogen",
-    }
+  pub fn new(name: impl Into<String>) -> Self {
+    Self(name.into())
   }
 
-  /// The model's recommended default reasoning effort in Gemini 4.
-  pub const fn default_effort(self) -> Effort {
-    match self {
-      Self::Neon | Self::Hydrogen => Effort::High,
-      Self::Carbon => Effort::Medium,
-    }
+  pub fn name(&self) -> &str {
+    &self.0
   }
 
-  pub const fn thinking(self, effort: Effort) -> &'static str {
-    match (self, effort) {
-      (_, Effort::Low) => "low",
-      (_, Effort::Medium) => "medium",
-      (_, Effort::High) | (Self::Carbon, Effort::Max) => "high",
-      (_, Effort::Max) => "xhigh",
-    }
+  pub const fn default_effort(&self) -> Effort {
+    Effort::High
   }
 
   pub fn parse(name: &str) -> Option<Self> {
-    match name.trim() {
-      "neon" | "gemini-4-neon" => Some(Self::Neon),
-      "carbon" | "gemini-4-carbon" => Some(Self::Carbon),
-      "hydrogen" | "gemini-4-hydrogen" => Some(Self::Hydrogen),
-      _ => None,
+    let name = name.trim();
+    if name.is_empty() {
+      return None;
     }
+    Some(Self(name.to_string()))
   }
 }
 
@@ -53,17 +52,11 @@ mod tests {
   use super::*;
 
   #[test]
-  fn models_map_efforts_and_recommended_defaults() {
-    assert_eq!(Model::Neon.default_effort(), Effort::High);
-    assert_eq!(Model::Hydrogen.default_effort(), Effort::High);
-    assert_eq!(Model::Carbon.default_effort(), Effort::Medium);
-
-    assert_eq!(Model::Neon.thinking(Effort::Low), "low");
-    assert_eq!(Model::Neon.thinking(Effort::Medium), "medium");
-    assert_eq!(Model::Neon.thinking(Effort::High), "high");
-    assert_eq!(Model::Neon.thinking(Effort::Max), "xhigh");
-
-    assert_eq!(Model::Carbon.thinking(Effort::Medium), "medium");
-    assert_eq!(Model::Carbon.thinking(Effort::Max), "high");
+  fn defaults_to_deepseek_flash_and_accepts_any_provider_model() {
+    assert_eq!(Model::default().name(), "deepseek-flash");
+    assert_eq!(Model::default().default_effort(), Effort::High);
+    assert_eq!(Model::parse(" deepseek-v4-pro ").unwrap().name(), "deepseek-v4-pro");
+    assert_eq!(Model::parse("gpt-5.4").unwrap().name(), "gpt-5.4");
+    assert_eq!(Model::parse("  "), None);
   }
 }

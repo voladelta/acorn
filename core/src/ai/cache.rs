@@ -1,6 +1,6 @@
 //! Cache
 //! =====
-//! A marked block ends a prefix Gemini may cache. Single flight, as a
+//! A marked block ends a prefix the provider may cache. Single flight, as a
 //! request is sent: one whose prefix no call cached within TTL leads; one
 //! whose prefix a leader is writing waits until the leader's response
 //! begins (only then can it read the entry). So a leader is never a
@@ -79,7 +79,7 @@ fn keys(ask: &Ask) -> Vec<u64> {
     return Vec::new();
   };
   let mut h = DefaultHasher::new();
-  (ask.model, ask.model.thinking(ask.effort), &ask.system, &ask.user).hash(&mut h);
+  (&ask.model, ask.effort, &ask.system, &ask.user).hash(&mut h);
   let mut key = h.finish();
   blocks[..=last]
     .iter()

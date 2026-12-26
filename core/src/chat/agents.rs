@@ -98,13 +98,12 @@ fn no_effort(given: &Value) -> Out {
 
 fn requested_model(given: &Value) -> Result<Model, Out> {
   if given.is_null() {
-    return Ok(Model::Neon);
+    return Ok(config::get().llm_model.clone());
   }
   given
     .as_str()
     .and_then(Model::parse)
-    .filter(|model| matches!(model, Model::Neon | Model::Hydrogen))
-    .ok_or_else(|| Out::fail("Choose neon or hydrogen."))
+    .ok_or_else(|| Out::fail("Model must be a non-empty model id."))
 }
 
 /// An agent's report as logged: `[Name]` on its own line, its replies,
@@ -455,7 +454,7 @@ impl Engine {
       Err(why) => return why,
     };
     let effort = match &input["effort"] {
-      Value::Null => model.default_effort(),
+      Value::Null => config::get().llm_reasoning_effort,
       val => match val.as_str().and_then(Effort::parse) {
         Some(effort) => effort,
         None => return no_effort(val),
@@ -516,7 +515,7 @@ impl Engine {
     };
     let names: Vec<String> = tasks
       .iter()
-      .map(|task| self.lock().start(effort, model, task, view.clone()))
+      .map(|task| self.lock().start(effort, model.clone(), task, view.clone()))
       .collect();
     format!(
       "Delegated to {}. Each one's report will reach you as a message when it finishes.",
@@ -722,7 +721,7 @@ impl Chat {
 
   /// An agent started on its task, its log opened with what it is.
   fn start(&mut self, effort: Option<Effort>, model: Model, task: &str, view: View) -> String {
-    let name = match self.mem.agent_new(effort, model) {
+    let name = match self.mem.agent_new(effort, model.clone()) {
       Ok(name) => name,
       Err(err) => return format!("(no agent: {err})"),
     };
@@ -769,11 +768,11 @@ impl Chat {
     let effort = agent
       .effort
       .or(config::get().agents)
-      .unwrap_or_else(|| agent.model.default_effort());
+      .unwrap_or(config::get().llm_reasoning_effort);
     let mut blocks = agent.view.blocks.clone();
     blocks.push(log);
     Some(ai::Ask {
-      model: agent.model,
+      model: agent.model.clone(),
       effort,
       system,
       blocks,
@@ -885,26 +884,33 @@ mod tests {
   use super::*;
 
   #[test]
-  fn hydrogen_requires_an_explicit_model_selection() {
+  fn requested_model_defaults_to_configured_model_and_accepts_any_non_empty_id() {
     use serde_json::json;
-    assert_eq!(requested_model(&Value::Null).ok(), Some(Model::Neon));
-    assert_eq!(requested_model(&json!("hydrogen")).ok(), Some(Model::Hydrogen));
-    assert_eq!(requested_model(&json!("gemini-4-hydrogen")).ok(), Some(Model::Hydrogen));
-    assert!(requested_model(&json!("other")).is_err());
+    assert_eq!(requested_model(&Value::Null).ok(), Some(config::get().llm_model.clone()));
+    assert_eq!(
+      requested_model(&json!("deepseek-v4-pro")).ok(),
+      Some(Model::new("deepseek-v4-pro"))
+    );
+    assert_eq!(
+      requested_model(&json!("  gpt-5  ")).ok(),
+      Some(Model::new("gpt-5"))
+    );
+    assert!(requested_model(&json!("")).is_err());
+    assert!(requested_model(&json!("   ")).is_err());
   }
 
   #[tokio::test]
-  async fn subagents_default_to_the_models_recommended_effort_unless_specified() {
+  async fn subagents_default_to_the_configured_effort_unless_specified() {
     let dir = tempfile::tempdir().unwrap();
     let engine = crate::chat::tests::open(dir.path());
     let mut chat = engine.lock();
+    let default_effort = config::get().llm_reasoning_effort;
     for (model, explicit, expected) in [
-      (Model::Neon, None, Model::Neon.default_effort()),
-      (Model::Hydrogen, None, Model::Hydrogen.default_effort()),
-      (Model::Carbon, None, Model::Carbon.default_effort()),
-      (Model::Neon, Some(Effort::Medium), Effort::Medium),
+      (Model::default(), None, default_effort),
+      (Model::new("deepseek-v4-pro"), None, default_effort),
+      (Model::default(), Some(Effort::Medium), Effort::Medium),
     ] {
-      let name = chat.mem.agent_new(explicit, model).unwrap();
+      let name = chat.mem.agent_new(explicit, model.clone()).unwrap();
       chat
         .agents
         .insert(name.clone(), Agent::new(&name, explicit, model, View::default()));
@@ -922,8 +928,8 @@ mod tests {
     }
     let name = {
       let mut chat = engine.lock();
-      let name = chat.mem.agent_new(None, Model::Neon).unwrap();
-      let mut agent = Agent::new(&name, None, Model::Neon, View::default());
+      let name = chat.mem.agent_new(None, Model::default()).unwrap();
+      let mut agent = Agent::new(&name, None, Model::default(), View::default());
       agent.doing = Doing::Calling {
         call: call.handle.clone(),
         again: false,
@@ -979,7 +985,7 @@ mod tests {
       let mut chat = engine.lock();
       chat
         .agents
-        .insert("Test".into(), Agent::new("Test", None, Model::Neon, view));
+        .insert("Test".into(), Agent::new("Test", None, Model::default(), view));
       assert!(chat.agent_ask("Test").unwrap().imgs.is_empty());
     }
     halt.cancel();
@@ -1029,10 +1035,10 @@ mod tests {
     assert_eq!(after.purged(), since);
     assert_eq!(before.purged().len(), 4);
     let mut chat = engine.lock();
-    let name = chat.mem.agent_new(None, Model::Neon).unwrap();
+    let name = chat.mem.agent_new(None, Model::default()).unwrap();
     chat
       .agents
-      .insert(name.clone(), Agent::new(&name, None, Model::Neon, view));
+      .insert(name.clone(), Agent::new(&name, None, Model::default(), view));
     let kit = chat.kit(chat.agents.get(&name));
     drop(chat);
     assert_eq!(kit.purged(), since, "though its call is built after them");

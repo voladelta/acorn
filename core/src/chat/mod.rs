@@ -414,7 +414,7 @@ impl Chat {
       + &asks
       + &crate::facts::prompt(&self.me.id);
     ai::Ask {
-      model: self.me.model,
+      model: self.me.model.clone(),
       effort: self.me.effort,
       system: crate::tools::system(&head),
       blocks: Vec::new(),

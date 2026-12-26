@@ -1,7 +1,7 @@
 //! Assistants
 //! ==========
 //! Who the person chats with, as people: Acorn, the general assistant (the
-//! config's chat, at its `pick`); Max, the thoughtful expert (at max
+//! config's chat, at its `llm_reasoning_effort`); Max, the thoughtful expert (at max
 //! effort); then those an assistant created as asked (`create_assistant`),
 //! each a name, an about (who it is, one line the app shows), its
 //! instructions (its system prompt), its welcome (its chat's first
@@ -39,6 +39,17 @@ The other assistants come to me too, when they're stuck.
 
 Bring me something hard.";
 
+fn default_model() -> Model {
+  #[cfg(feature = "engine")]
+  {
+    crate::config::get().llm_model.clone()
+  }
+  #[cfg(not(feature = "engine"))]
+  {
+    Model::default()
+  }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assistant {
   pub id: String,
@@ -50,7 +61,7 @@ pub struct Assistant {
   #[serde(default, skip_serializing_if = "String::is_empty")]
   pub welcome: String,
   pub effort: Effort,
-  #[serde(default)]
+  #[serde(default = "default_model")]
   pub model: Model,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub archived: bool,
@@ -65,7 +76,7 @@ impl Assistant {
       instructions: MAX_WAY.into(),
       welcome: MAX_HELLO.into(),
       effort: Effort::Max,
-      model: Model::Carbon,
+      model: default_model(),
       archived: false,
     }
   }

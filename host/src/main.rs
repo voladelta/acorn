@@ -120,18 +120,27 @@ fn day(secs: u64) -> String {
   format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// `<data>/config.json`: provider keys (environment wins) and each
+struct HostConfig {
+  llm_endpoint: String,
+  llm_api_key: String,
+  llm_model: String,
+  llm_reasoning_effort: String,
+  exa_key: String,
+  budget: f64,
+}
+
+/// `<data>/config.json`: provider settings (environment wins) and each
 /// person's budget, USD a day.
-fn config(data: &Path) -> (String, String, f64) {
+fn config(data: &Path) -> HostConfig {
   let file = data.join("config.json");
   let conf: HashMap<String, serde_json::Value> = match std::fs::read_to_string(&file) {
     Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| fail(format!("{}: {e}", file.display()))),
     Err(_) => HashMap::new(),
   };
   let env = |name: &str| std::env::var(name).ok().filter(|k| !k.trim().is_empty());
-  let key = |name: &str| {
-    env(name)
-      .or_else(|| env(&format!("ACORN_{name}")))
+  let setting = |name: &str| {
+    env(&format!("ACORN_{name}"))
+      .or_else(|| env(name))
       .unwrap_or_else(|| {
         conf
           .get(&name.to_ascii_lowercase())
@@ -150,7 +159,24 @@ fn config(data: &Path) -> (String, String, f64) {
       .filter(|b| *b >= 0.0)
       .unwrap_or_else(|| fail(format!("{}: budget is USD a day, as 1 or 0.5", file.display()))),
   };
-  (key("GEMINI_API_KEY"), key("EXA_API_KEY"), budget)
+  HostConfig {
+    llm_endpoint: setting("LLM_ENDPOINT"),
+    llm_api_key: setting("LLM_API_KEY"),
+    llm_model: setting("LLM_MODEL"),
+    llm_reasoning_effort: setting("LLM_REASONING_EFFORT"),
+    exa_key: env("EXA_API_KEY")
+      .or_else(|| env("ACORN_EXA_API_KEY"))
+      .unwrap_or_else(|| {
+        conf
+          .get("exa_api_key")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .into()
+      })
+      .trim()
+      .to_string(),
+    budget,
+  }
 }
 
 /// Next to this binary, else `name` on PATH.
@@ -172,10 +198,10 @@ fn serve(a: Args) {
   let web = web(&a, &server);
   walled(&a);
   store::make_dir(&a.data).unwrap_or_else(|e| fail(e));
-  let (key, exa_key, budget) = config(&a.data);
-  if key.is_empty() {
+  let cfg = config(&a.data);
+  if cfg.llm_api_key.is_empty() {
     eprintln!(
-      "acorn-host: no Gemini key (GEMINI_API_KEY, or gemini_api_key in {}/config.json)",
+      "acorn-host: no LLM API key (ACORN_LLM_API_KEY, or llm_api_key in {}/config.json)",
       a.data.display()
     );
   }
@@ -188,9 +214,12 @@ fn serve(a: Args) {
       server,
       web,
       sandbox: a.sandbox,
-      key,
-      exa_key,
-      budget,
+      llm_endpoint: cfg.llm_endpoint,
+      llm_api_key: cfg.llm_api_key,
+      llm_model: cfg.llm_model,
+      llm_reasoning_effort: cfg.llm_reasoning_effort,
+      exa_key: cfg.exa_key,
+      budget: cfg.budget,
     },
     secure: a.public.as_deref().is_some_and(|p| p.starts_with("https://")),
     runners: Mutex::new(HashMap::new()),

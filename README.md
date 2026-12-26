@@ -4,7 +4,7 @@ One chat with an AI agent that never ends, as a web app on macOS and Linux: ever
 
 ```bash
 (cd web && bun install && bun run build)
-GEMINI_API_KEY=... cargo run --release -p acorn-server
+ACORN_LLM_API_KEY=... cargo run --release -p acorn-server
 ```
 
 ## TL;DR
@@ -16,7 +16,7 @@ GEMINI_API_KEY=... cargo run --release -p acorn-server
 | Feature | What it does |
 |---|---|
 | **Memory tree** | Every message kept in `chat.db`; a binary tree of summaries, at most 512 bytes each, built in the background by the compactor |
-| **Bounded view** | The view the model reads stays under 2 MB (about 500k tokens, within Gemini 4's 1M unified context); past that, the oldest lines merge first |
+| **Bounded view** | The view the model reads stays under 2 MB (about 500k tokens, within a 1M context window); past that, the oldest lines merge first |
 | **Unfold** | `unfold(id, n)` opens a line into the two it was made from; `unfold(id, 1)` gives a message whole, with its images |
 | **Agent tools** | One `luau` tool for hands: Luau code, in a VM of the agent's own that keeps its globals between calls, that reads, writes and edits files and runs commands on your machine, in a work dir of the agent's own, and searches and fetches the web through Exa Search and Contents; agents delegated one task each, in parallel |
 | **Assistants** | Acorn (general assistant), Max (thoughtful expert) and those they create on request, each a person with a name and an about, its own chat, memory and work dir, in a sidebar |
@@ -43,13 +43,13 @@ merges     0+2     2+2     4+2     6+2            two lines into one
 a view:    0+4 | 4+2 | 6+1 | 7+1 | 8+1 ...        old: merged; recent: one each
 ```
 
-Each line is named `id+n`: the `n` messages from `id` on. A message short enough is its own line; a longer one, and every merge, is written by a compaction call on the configured `compactor` effort. When the view passes its byte limit, a batch merges the most due pairs (the oldest since their last message) down to half, so between batches the view changes only at its end and eligible Gemini prefixes can be cached implicitly.
+Each line is named `id+n`: the `n` messages from `id` on. A message short enough is its own line; a longer one, and every merge, is written by a compaction call on the configured `compactor` effort. When the view passes its byte limit, a batch merges the most due pairs (the oldest since their last message) down to half, so between batches the view changes only at its end and eligible prefixes can be cached by the provider.
 
 The model is told to find the latest mention of anything it needs in the view and unfold until it has it whole, before it acts, guesses or asks. When no line mentions it, `search` finds the messages holding a word or name (a full-text index of `chat.db`), and it unfolds the ids found.
 
 ## Platforms
 
-Acorn's window runs in a browser as an [Octane](https://octanejs.dev) page built with Base UI and shadcn (`web/`). The engines (memory, Gemini Interactions loop, the agent's tools) are Unix-only, so `acorn-server` runs them natively on macOS or Linux and serves the page and its API.
+Acorn's window runs in a browser as an [Octane](https://octanejs.dev) page built with Base UI and shadcn (`web/`). The engines (memory, Responses API loop, the agent's tools) are Unix-only, so `acorn-server` runs them natively on macOS or Linux and serves the page and its API.
 
 | Target | Build | Window | Engines |
 |---|---|---|---|
@@ -59,7 +59,7 @@ Windows is not a target.
 
 ## Install
 
-Acorn builds from source. It needs a Rust toolchain with the 2024 edition, Bun for the web page, and a Gemini API key for model calls (plus `xdg-open` on Linux for `tree`).
+Acorn builds from source. It needs a Rust toolchain with the 2024 edition, Bun for the web page, and an API key for a Responses API provider (defaulting to DeepSeek; plus `xdg-open` on Linux for `tree`).
 
 ```bash
 git clone https://github.com/voladelta/acorn
@@ -70,13 +70,18 @@ cargo build --release -p acorn-server
 
 ## Quick start
 
-1. Give Acorn your Gemini key, either in the environment or in `~/.acorn/config.json`:
+1. Configure your LLM provider in `~/.acorn/config.json` (defaults to DeepSeek `https://api.deepseek.com`, `deepseek-flash`, reasoning effort `high`):
 
    ```json
-   { "gemini_api_key": "..." }
+   {
+     "llm_endpoint": "https://api.deepseek.com",
+     "llm_api_key": "...",
+     "llm_model": "deepseek-flash",
+     "llm_reasoning_effort": "high"
+   }
    ```
 
-   For web search and page reads, also set `EXA_API_KEY` or add `exa_api_key` to the same file.
+   Only `llm_api_key` is required when using the DeepSeek defaults (or set `ACORN_LLM_API_KEY` in the environment). For web search and page reads, also set `EXA_API_KEY` or add `exa_api_key` to the same file.
 
 2. Build the web page and run the server:
 
@@ -106,7 +111,7 @@ acorn-host signout u1a2b3c4d5 # sign them out of every device (a lost one); a ne
 acorn-host users           # id, name, created, up or down
 ```
 
-A link shows a sign-in button (so a chat app's link preview doesn't use it up), signs in once when pressed, and is good for 7 days; another site can't press it for you. A device stays signed in for a year, or till `signout`. The data dir is `$ACORN_HOST_DIR`, else `~/.acorn-host`; Its `config.json` holds `gemini_api_key`, optional `exa_api_key` for web tools, and `budget`, USD a day per person (1 by default). `GEMINI_API_KEY` and `EXA_API_KEY` override the corresponding config entries. Put it behind HTTPS (Caddy, or a Cloudflare Tunnel).
+A link shows a sign-in button (so a chat app's link preview doesn't use it up), signs in once when pressed, and is good for 7 days; another site can't press it for you. A device stays signed in for a year, or till `signout`. The data dir is `$ACORN_HOST_DIR`, else `~/.acorn-host`; Its `config.json` holds `llm_api_key`, optional `llm_endpoint`, `llm_model`, `llm_reasoning_effort`, optional `exa_api_key` for web tools, and `budget`, USD a day per person (1 by default). `ACORN_LLM_*` and `EXA_API_KEY` override the corresponding config entries. Put it behind HTTPS (Caddy, or a Cloudflare Tunnel).
 
 Each person's agent can read the provider keys in their server's environment. Invite only people you would share those keys with. The network is shared, so a service on the machine's localhost with no password of its own is open to every person's agent. The shared network namespace also exposes abstract Unix sockets, including ones used by some X11 and D-Bus setups.
 
@@ -133,7 +138,7 @@ Ask for what you want in plain words: "stop", "fire Scout", "have three agents c
 | `unfold`, `date`, `search` | everyone | Open a line of the view; a message's date; find the messages whose words match (full text, newest first) |
 | `list_skills`, `load_skill` | everyone | The user's skills (how-tos for kinds of task), those that fit the task first (with a TypeSafe key), and one's steps |
 | `abilities` | everyone | What the caller is and has: who it is, its tools, luau's globals and the plugin giving each, broken plugins, skills, and where Acorn's dir and source are |
-| `luau` | everyone | Runs Luau code in the caller's own VM (globals kept between calls), with `read`, `write`, `edit`, `sh`, `web_search`, `web_fetch`, `view`, `ocr`, `decide`, `relevant` and `json`, on the engines' machine in the caller's own dir under the work dir (write and edit need a read first; 120 s of Luau time a call, sh up to 600 s). `view` shows the model an image; `ocr` reads a PDF, Word or PowerPoint document or an image through Gemini document and image input |
+| `luau` | everyone | Runs Luau code in the caller's own VM (globals kept between calls), with `read`, `write`, `edit`, `sh`, `web_search`, `web_fetch`, `view`, `ocr`, `decide`, `relevant` and `json`, on the engines' machine in the caller's own dir under the work dir (write and edit need a read first; 120 s of Luau time a call, sh up to 600 s). `view` shows the model an image; `ocr` reads a PDF, Word or PowerPoint document or an image through the configured provider (DeepSeek `/v1/tools/ocr` for documents on DeepSeek, Responses API otherwise) |
 | `delegate`, `tell`, `fire` | assistants | Give agents one task each, in parallel, in the background; message one at work (it cuts in); fire one or all |
 | `create_assistant`, `archive_assistant`, `restore_assistant` | with you | Make an assistant (name, about, instructions, welcome, optional model and effort); take one off the sidebar, its files kept; bring it back |
 | `list_assistants`, `ask_assistant` | with you | List the other assistants (or those a query matches) and ask one, in your two's thread; its reply comes back as a message |
@@ -197,16 +202,18 @@ Settings come from `$ACORN_DIR/config.json` (default `~/.acorn/config.json`). An
 
 | Key | Default | Meaning |
 |---|---|---|
-| `gemini_api_key` | none | Gemini API key for chat and document reading. `GEMINI_API_KEY` wins. |
+| `llm_endpoint` | `https://api.deepseek.com` | Base URL (or full `/responses` URL) of any OpenAI Responses API-compatible provider. `ACORN_LLM_ENDPOINT` wins. |
+| `llm_api_key` | none | Bearer API key for the Responses API provider. `ACORN_LLM_API_KEY` wins. |
+| `llm_model` | `deepseek-flash` | Default model ID for chat, compactions, assistants, and subagents. `ACORN_LLM_MODEL` wins. |
+| `llm_reasoning_effort` | `high` | Default reasoning effort (`none`, `low`, `medium`, `high`, `max`). `ACORN_LLM_REASONING_EFFORT` wins. |
 | `exa_api_key` | none | Exa API key for web search and page reads. `EXA_API_KEY` takes precedence over `ACORN_EXA_API_KEY` and the file. |
 | `typesafe_api_key` | none | TypeSafe's key, for `decide`, `relevant` and sorting skills by task; the `TYPESAFE_API_KEY` variable wins |
 | `telegram_bot_token` | none | A Telegram bot's token: Telegram App runs with it; the `TELEGRAM_BOT_TOKEN` variable wins |
 | `chat` | `default` | Acorn's own chat id (letters, digits, `_`, `-`) |
 | `chats` | `$ACORN_DIR/chats` | Where the chats live, a dir each by id |
 | `work` | `$ACORN_DIR/work` | Where the agents' tools work |
-| `pick` | `high` | Acorn's effort (`low`, `medium`, `high`, `max`). Defaults to Neon's recommended `high` thinking level; `max` selects `xhigh` on Neon and Hydrogen and `high` on Carbon. |
 | `compactor` | `low` | The effort of every summary call |
-| `agents` | model default | Default reasoning effort of delegated agents (`high` on Neon and Hydrogen, `medium` on Carbon) unless overridden |
+| `agents` | `llm_reasoning_effort` | Default reasoning effort of delegated agents unless overridden |
 | `view` | `2000000` | Bytes past which a view merges to half; from 32 KB to 2 MB |
 | `budget` | none | USD a day (here) that every chat's calls may spend together; once reached, no request goes till midnight: a turn says why, summaries wait. `0`: none |
 | `rules` | none | A file appended to every system prompt: who you are, how you want work done |
@@ -235,9 +242,9 @@ Settings come from `$ACORN_DIR/config.json` (default `~/.acorn/config.json`). An
 
 ## Privacy
 
-- The chat and its summaries are sent to Gemini on every call, as is any fact an assistant sees.
+- The chat and its summaries are sent to the configured LLM provider on every call, as is any fact an assistant sees.
 - With Telegram, all Telegram App says, and what you write to it, goes through Telegram; and the groups the bot is in are kept here for 24 hours, readable by Telegram App.
-- Web search and page reads go to Exa. Files passed to `ocr` go to Gemini. Plugins can send data to their own providers.
+- Web search and page reads go to Exa. Files passed to `ocr` go to the configured LLM provider. Plugins can send data to their own providers.
 - `purge` erases a message at once from everything a call or the app can see. It is held in `chat.db` for ten minutes, so `unpurge` can take it back; its text and old bytes stay in the file until a wipe deletes it and rewrites the file, which runs once the chat is idle (no turn, agent or summary at work) and no purge is still in its ten minutes, and is retried at the next launch if it fails or Acorn quits first. A purge by a secret's text can't be taken back: every message holding it, including one already purged by id, is let go of at once and erased by the next wipe.
 - A purge by text also lets go of every summary holding that text (one written with the message in its context may have copied it), forgets the facts holding it, and has the calls then running (the turn that purges, an agent's) send it as `[purged]` from their next request on: their prompts were built before the purge. A purge by id does none of these (a call then running keeps the message in its prompt until it ends), nor does either find a secret a summary reworded.
 - New imports preserve each message's page boundaries for purge and undo. Older imports recorded only the boundary of the entire batch. Each page of those imports can be purged and restored individually by its existing id.
@@ -246,7 +253,7 @@ Settings come from `$ACORN_DIR/config.json` (default `~/.acorn/config.json`). An
 ## Limitations
 
 - No Windows build and no CLI. The web window needs `acorn-server` on a macOS or Linux machine; it can't run the engines in the browser.
-- Acorn, custom assistants and delegated subagents use Gemini 4 Neon with high thinking by default. Ask for Hydrogen when creating a custom assistant or delegating a subagent to select it. Max uses Gemini 4 Carbon with high thinking. Compaction and document reading use Hydrogen.
+- Acorn, Max, custom assistants, compactions, and delegated subagents use the configured `llm_model` (default `deepseek-flash`). Acorn uses `llm_reasoning_effort` (default `high`), Max uses `max`, and compactions use `compactor` (default `low`). You can specify another model ID or effort when creating an assistant or delegating a subagent.
 - Chats kept by UniiChat (JSONL day files) are not read; Acorn starts them anew.
 - The view loses detail with age by design: an old line covers many messages, and what its summary left out is found only by unfolding.
 - Facts beyond 16 KB are left out of the system prompt, oldest first.
@@ -261,7 +268,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-The workspace has four crates: `core` (`acorn-core`: the memory tree, compactor, Gemini Interactions loop, tools, import, facts, timers, and the `bridge` a chat app plugs into), `server` (`acorn-server`: the engines and API for the web window), `host` (`acorn-host`: multi-user sandboxed hosting for `acorn-server`), and `bridges/telegram` (`acorn-telegram`: Telegram App); the web window itself is the Bun package in `web/`.
+The workspace has four crates: `core` (`acorn-core`: the memory tree, compactor, Responses API loop, tools, import, facts, timers, and the `bridge` a chat app plugs into), `server` (`acorn-server`: the engines and API for the web window), `host` (`acorn-host`: multi-user sandboxed hosting for `acorn-server`), and `bridges/telegram` (`acorn-telegram`: Telegram App); the web window itself is the Bun package in `web/`.
 
 ## License
 

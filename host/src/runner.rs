@@ -24,7 +24,10 @@ pub struct Plan {
   pub server: PathBuf,
   pub web: PathBuf,
   pub sandbox: bool,
-  pub key: String,
+  pub llm_endpoint: String,
+  pub llm_api_key: String,
+  pub llm_model: String,
+  pub llm_reasoning_effort: String,
   pub exa_key: String,
   pub budget: f64,
 }
@@ -153,13 +156,22 @@ impl Runner {
       .env("HOME", &self.home)
       .env("ACORN_DIR", &acorn)
       .env("ACORN_TOKEN", token)
-      .env("GEMINI_API_KEY", &plan.key)
+      .env("ACORN_LLM_API_KEY", &plan.llm_api_key)
       .env("EXA_API_KEY", &plan.exa_key)
       .env("ACORN_BUDGET", plan.budget.to_string())
       .current_dir(&self.home)
       .stdin(std::process::Stdio::null())
       .stdout(log.try_clone().map_err(|e| e.to_string())?)
       .stderr(log);
+    if !plan.llm_endpoint.is_empty() {
+      cmd.env("ACORN_LLM_ENDPOINT", &plan.llm_endpoint);
+    }
+    if !plan.llm_model.is_empty() {
+      cmd.env("ACORN_LLM_MODEL", &plan.llm_model);
+    }
+    if !plan.llm_reasoning_effort.is_empty() {
+      cmd.env("ACORN_LLM_REASONING_EFFORT", &plan.llm_reasoning_effort);
+    }
     if let Some((_, w)) = &info {
       let fd = w.as_raw_fd();
       use std::os::unix::process::CommandExt as _;

@@ -31,7 +31,7 @@ impl Chat {
     State {
       busy: self.busy(),
       wait,
-      model: self.me.model,
+      model: self.me.model.clone(),
       agents: self.working(),
       pins: self.mem.pinned().iter().map(memory::head).collect(),
       importing: self.importing(),

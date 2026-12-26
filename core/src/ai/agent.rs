@@ -1,6 +1,6 @@
 //! Agent
 //! =====
-//! Gemini in Acorn's own loop. Each step sends every item and streams
+//! The Responses API in Acorn's own loop. Each step sends every item and streams
 //! one output; tool calls run in order, and the call ends at a step with
 //! no tools and nothing sent. A message that cuts in (`Say::cut`: the
 //! user's, or whoever the call works for) stops the step in flight, as a
@@ -30,7 +30,7 @@
 //! cut short (a stop's, a message's, a stream's end) tells no usage, so
 //! what it sent and read is counted (`used`).
 
-use super::gemini::{self, Got, Halt, IDLE, Item, MAX_OUTPUT_TOKENS, Step, URL};
+use super::responses::{self, Got, Halt, IDLE, Item, MAX_OUTPUT_TOKENS, Step};
 use super::{Ask, End, Event, On, Out, Spec, Stop, Used, cache, nap, pace};
 use crate::wire::{Live, live_push};
 use crate::{Kind, Say, clip, config, price};
@@ -48,7 +48,7 @@ const BUSY: &str = "the AI service is busy or unavailable right now";
 
 /// The least room for its output a request is sent with: with less left
 /// of the model's context, the call sheds.
-const LEAST: u64 = gemini::LEAST_OUTPUT_TOKENS;
+const LEAST: u64 = responses::LEAST_OUTPUT_TOKENS;
 
 /// What a tool result dropped to fit the model's context reads.
 const SHED: &str = "[dropped: this call outgrew the model's context; run it again if still needed]";
@@ -95,9 +95,12 @@ async fn turns(
   cancel: &CancellationToken,
   end: &mut End,
 ) -> Result<(), String> {
-  let key = &config::get().key;
+  let key = &config::get().llm_api_key;
   if key.is_empty() {
-    return Err(format!("no API key: set {}", config::KEY_VAR));
+    return Err(format!(
+      "no API key: set llm_api_key in config.json or {}",
+      config::KEY_VAR
+    ));
   }
   let tools: Vec<Spec> = ask.tools.as_ref().map_or_default(|t| t.specs());
   let mut items = vec![Item::User {
@@ -107,10 +110,10 @@ async fn turns(
   let mut room = MAX_OUTPUT_TOKENS;
   while !cancel.is_cancelled() {
     let cut = cancel.child_token();
-    let mut body = gemini::body(ask, &items, &tools, room);
+    let mut body = responses::body(ask, &items, &tools, room);
     // one purged as the call ran: its prompt, built before, holds it
     let secrets = ask.tools.as_ref().map_or_default(|t| t.purged());
-    gemini::veil(&mut body, &secrets);
+    responses::veil(&mut body, &secrets);
     let step = heard.till_cut(step(ask, on, key, body, &cut), &cut).await;
     if step.halt == Halt::Fail && context_limit(&step.why) && fit(&mut room, &mut items, on) {
       continue;
@@ -187,7 +190,7 @@ fn parts<'a>(texts: impl Iterator<Item = &'a String>) -> Vec<String> {
 }
 
 /// What a step's output said: its replies.
-fn said(entries: &[gemini::Entry]) -> Vec<&str> {
+fn said(entries: &[responses::Entry]) -> Vec<&str> {
   entries
     .iter()
     .filter(|e| e.kind == Kind::Acorn)
@@ -434,7 +437,7 @@ async fn send(
   let mut read = Read::default();
   let post = HTTP
     .post(url())
-    .header("x-goog-api-key", key)
+    .header("authorization", format!("Bearer {key}"))
     .header("content-type", "application/json")
     .body(json)
     .send();
@@ -466,7 +469,7 @@ async fn send(
     meter(Used {
       effort: ask.effort,
       usage,
-      micros: price::cost(ask.model, usage, now),
+      micros: price::cost(&ask.model, usage, now),
       at: now.timestamp_millis(),
     });
   }
@@ -487,9 +490,7 @@ fn header(res: &reqwest::Response, name: &str) -> Option<String> {
 /// request is at fault, else down.
 async fn refused(res: reqwest::Response, model: &str, key: &str, cancel: &CancellationToken) -> Step {
   let status = res.status().as_u16();
-  let id = header(&res, "x-request-id")
-    .or_else(|| header(&res, "x-goog-request-id"))
-    .map_or(String::new(), |id| format!(" [{id}]"));
+  let id = header(&res, "x-request-id").map_or(String::new(), |id| format!(" [{id}]"));
   // its why may stall as a stream does: a stop cuts it too
   let told = tokio::select! {
       told = tokio::time::timeout(IDLE, res.text()) => told,
@@ -497,11 +498,14 @@ async fn refused(res: reqwest::Response, model: &str, key: &str, cancel: &Cancel
   };
   let body = told.ok().and_then(Result::ok).unwrap_or_default();
   let error = serde_json::from_str::<Value>(&body).unwrap_or_default();
-  let key_error = error["error"]["details"]
-    .as_array()
-    .into_iter()
-    .flatten()
-    .any(|d| d["reason"].as_str().is_some_and(|r| r.starts_with("API_KEY_")));
+  let err_code = error["error"]["code"]
+    .as_str()
+    .or_else(|| error["error"]["type"].as_str())
+    .unwrap_or_default();
+  let key_error = matches!(
+    err_code,
+    "invalid_api_key" | "authentication_error" | "unauthenticated"
+  );
   let halt = match status {
     408 | 409 | 429 | 500..=599 => Halt::Busy,
     400 | 413 | 422 if !key_error => Halt::Fail,
@@ -509,6 +513,7 @@ async fn refused(res: reqwest::Response, model: &str, key: &str, cancel: &Cancel
   };
   let why = error["error"]["message"]
     .as_str()
+    .or_else(|| error["message"].as_str())
     .unwrap_or_else(|| clip::head(&body, 2000))
     .replace(key, super::PURGED);
   if halt != Halt::Busy {
@@ -538,13 +543,13 @@ struct Read {
   usage: Option<price::Usage>,
 }
 
-/// Where requests go: Gemini's API (a test's: its own).
+/// Where requests go: the configured Responses API endpoint (a test's: its own).
 fn url() -> String {
   #[cfg(test)]
   if let Ok(api) = tests::API.try_with(String::clone) {
     return api;
   }
-  URL.to_string()
+  config::get().responses_url()
 }
 
 /// The stream's events, each told as it comes, as the step it gives.
@@ -621,21 +626,21 @@ async fn stream(
 /// short, none told) estimate text and image tokens separately.
 fn used(usage: Option<price::Usage>, read: u64, body: &Value, sent: usize, cached: usize) -> price::Usage {
   usage.unwrap_or_else(|| {
-    // Gemini 4 default image resolution allocates up to 1,120 tokens per image.
     const IMAGE_TOKENS: u64 = 1120;
     let mut image_bytes = 0;
     let mut images = 0;
-    for step in body["input"].as_array().into_iter().flatten() {
-      let parts = match step["type"].as_str() {
-        Some("user_input") => &step["content"],
-        Some("function_result") => &step["result"],
+    for item in body["input"].as_array().into_iter().flatten() {
+      let parts = match item["type"].as_str() {
+        Some("message") => &item["content"],
+        Some("function_call_output") => &item["output"],
         _ => continue,
       };
       for part in parts.as_array().into_iter().flatten() {
-        if part["type"] == "image"
-          && let Some(data) = part["data"].as_str()
+        if part["type"] == "input_image"
+          && let Some(url) = part["image_url"].as_str()
+          && url.starts_with("data:")
         {
-          image_bytes += data.len();
+          image_bytes += url.len();
           images += 1;
         }
       }
@@ -675,7 +680,7 @@ fn fail(why: &str, seen: &[Live], halt: Halt) -> Step {
   let entries = seen
     .iter()
     .filter(|l| !l.text.trim().is_empty() && !(halt == Halt::Lost && l.kind == Kind::Tool))
-    .map(|l| gemini::Entry {
+    .map(|l| responses::Entry {
       kind: l.kind,
       text: format!("{}{mark}", l.text.trim()),
       of: None,
@@ -783,18 +788,20 @@ mod tests {
   fn answer(text: &str) -> String {
     use serde_json::json;
     events(&[
-      json!({"event_type": "step.start", "index": 0, "step": {"type": "model_output"}}),
-      json!({"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": text}}),
-      json!({"event_type": "step.stop", "index": 0}),
-      json!({"event_type": "interaction.completed", "interaction": {"status": "completed",
-        "usage": {"total_input_tokens": 9, "total_cached_tokens": 5, "total_tool_use_tokens": 2,
-          "total_output_tokens": 2, "total_thought_tokens": 7}}}),
+      json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": []}}),
+      json!({"type": "response.output_text.delta", "output_index": 0, "delta": text}),
+      json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}}),
+      json!({"type": "response.completed", "response": {
+        "status": "completed",
+        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}],
+        "usage": {"input_tokens": 11, "input_tokens_details": {"cached_tokens": 5}, "output_tokens": 9}
+      }}),
     ])
   }
 
   fn ask(meter: Option<crate::ai::Meter>) -> Ask {
     Ask {
-      model: crate::model::Model::Neon,
+      model: crate::model::Model::default(),
       effort: crate::effort::Effort::Low,
       system: "test".into(),
       blocks: vec![crate::Block::new("hello", false)],
@@ -809,7 +816,7 @@ mod tests {
 
   /// One request of `ask` sent to the API at `url`.
   async fn sent(ask: &Ask, on: &On, url: String, cancel: &CancellationToken) -> (u16, Step) {
-    let body = gemini::body(ask, &[], &[], MAX_OUTPUT_TOKENS);
+    let body = responses::body(ask, &[], &[], MAX_OUTPUT_TOKENS);
     let mut flight = cache::wait(ask).await;
     let (status, sent) = API
       .scope(url, send(ask, on, "acorn-test-key", &body, &mut flight, cancel))
@@ -823,8 +830,8 @@ mod tests {
   async fn a_request_cut_is_metered() {
     let url = api(|_| {
       let stream = events(&[
-        serde_json::json!({"event_type": "step.start", "index": 0, "step": {"type": "model_output"}}),
-        serde_json::json!({"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": "Moving the files"}}),
+        serde_json::json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": []}}),
+        serde_json::json!({"type": "response.output_text.delta", "output_index": 0, "delta": "Moving the files"}),
       ]);
       (200, stream)
     })
@@ -850,7 +857,7 @@ mod tests {
     assert_eq!(step.entries[0].text, "Moving the files\n[cut off]");
     let uses = uses.lock();
     assert_eq!(uses.len(), 1, "a request cut short is metered once");
-    let json = gemini::body(&ask, &[], &[], MAX_OUTPUT_TOKENS).to_string();
+    let json = responses::body(&ask, &[], &[], MAX_OUTPUT_TOKENS).to_string();
     let usage = price::Usage {
       input: (json.len() as u64).div_ceil(BYTES),
       write: 0,
@@ -912,8 +919,8 @@ mod tests {
     let body = |bytes| {
       serde_json::json!({
         "input": [
-          {"type": "user_input", "content": [{"type": "image", "data": "A".repeat(bytes)}]},
-          {"type": "function_result", "result": [{"type": "image", "data": "B".repeat(bytes)}]},
+          {"type": "message", "role": "user", "content": [{"type": "input_image", "image_url": format!("data:image/png;base64,{}", "A".repeat(bytes))}]},
+          {"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_image", "image_url": format!("data:image/png;base64,{}", "B".repeat(bytes))}]},
         ]
       })
     };
@@ -922,7 +929,7 @@ mod tests {
       used(None, 0, &body, body.to_string().len(), 0)
     };
     let small = estimate(4);
-    assert!((2240..2300).contains(&small.input));
+    assert!((2240..2350).contains(&small.input), "small.input={}", small.input);
     assert_eq!(estimate(500_000), small);
   }
 
@@ -996,7 +1003,7 @@ mod tests {
     let url = {
       let rooms = rooms.clone();
       api(move |req| {
-        let room = req["generation_config"]["max_output_tokens"].as_u64().unwrap();
+        let room = req["max_output_tokens"].as_u64().unwrap();
         rooms.lock().push(room);
         if room == MAX_OUTPUT_TOKENS {
           return (400, refusal(OVER));
@@ -1087,17 +1094,28 @@ mod tests {
         use serde_json::json;
         let args = json!({"text": SECRET}).to_string();
         (200, events(&[
-          json!({"event_type": "step.start", "index": 0, "step": {"type": "thought"}}),
-          json!({"event_type": "step.delta", "index": 0, "delta": {"type": "thought_summary", "content": {
-            "type": "text", "text": "I should purge the named key."}}}),
-          json!({"event_type": "step.delta", "index": 0, "delta": {"type": "thought_signature", "signature": "opaque"}}),
-          json!({"event_type": "step.stop", "index": 0}),
-          json!({"event_type": "step.start", "index": 1, "step": {
-            "type": "function_call", "id": "c1", "name": "purge", "arguments": {}}}),
-          json!({"event_type": "step.delta", "index": 1, "delta": {"type": "arguments_delta", "arguments": &args[..8]}}),
-          json!({"event_type": "step.delta", "index": 1, "delta": {"type": "arguments_delta", "arguments": &args[8..]}}),
-          json!({"event_type": "step.stop", "index": 1}),
-          json!({"event_type": "interaction.completed", "interaction": {"status": "requires_action"}}),
+          json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "content": []}}),
+          json!({"type": "response.reasoning_text.delta", "output_index": 0, "delta": "I should purge the named key."}),
+          json!({"type": "response.output_item.done", "output_index": 0, "item": {
+            "type": "reasoning",
+            "encrypted_content": "opaque",
+            "content": [{"type": "reasoning_text", "text": "I should purge the named key."}]
+          }}),
+          json!({"type": "response.output_item.added", "output_index": 1, "item": {
+            "type": "function_call", "call_id": "c1", "name": "purge", "arguments": ""
+          }}),
+          json!({"type": "response.function_call_arguments.delta", "output_index": 1, "delta": &args[..8]}),
+          json!({"type": "response.function_call_arguments.delta", "output_index": 1, "delta": &args[8..]}),
+          json!({"type": "response.output_item.done", "output_index": 1, "item": {
+            "type": "function_call", "call_id": "c1", "name": "purge", "arguments": args
+          }}),
+          json!({"type": "response.completed", "response": {
+            "status": "completed",
+            "output": [
+              {"type": "reasoning", "encrypted_content": "opaque", "content": [{"type": "reasoning_text", "text": "I should purge the named key."}]},
+              {"type": "function_call", "call_id": "c1", "name": "purge", "arguments": json!({"text": SECRET}).to_string()}
+            ]
+          }}),
         ]))
       })
       .await
@@ -1125,15 +1143,14 @@ mod tests {
       "it was in the prompt before the purge"
     );
     assert!(!reqs[1].to_string().contains(tail), "{}", reqs[1]);
-    assert_eq!(reqs[1]["system_instruction"], "Facts: the key is [purged]");
+    assert_eq!(reqs[1]["instructions"], "Facts: the key is [purged]");
     let input = reqs[1]["input"].as_array().unwrap();
     assert_eq!(input[0]["content"][0]["text"], "my key is [purged], keep it");
     assert_eq!(input[0]["content"][1]["text"], "no, purge it");
-    assert_eq!(input[1]["signature"], "opaque");
-    assert_eq!(input[2]["arguments"]["text"], "[purged]");
+    assert_eq!(input[1]["encrypted_content"], "opaque");
+    assert_eq!(input[2]["arguments"], "{\"text\":\"[purged]\"}");
     assert_eq!(input[3]["call_id"], "c1");
-    assert_eq!(input[3]["name"], "purge");
-    assert_eq!(input[3]["result"][0]["text"], "Purged [purged]");
+    assert_eq!(input[3]["output"], "Purged [purged]");
   }
 
   /// Secrets that overlap are veiled as one: none of the longer shows
@@ -1165,30 +1182,30 @@ mod tests {
   #[test]
   fn a_request_veiled_keeps_its_shape() {
     let mut body = serde_json::json!({
-      "system_instruction": "Facts: function_call",
+      "instructions": "Facts: function_call",
       "input": [
-        {"type": "user_input", "content": [
-          {"type": "text", "text": "purge function_call"},
-          {"type": "image", "mime_type": "image/png", "data": "function_call"},
+        {"type": "message", "role": "user", "content": [
+          {"type": "input_text", "text": "purge function_call"},
+          {"type": "input_image", "image_url": "data:image/png;base64,function_call"},
         ]},
-        {"type": "thought", "signature": "function_call"},
-        {"type": "function_call", "id": "c1-function_call", "name": "purge",
-         "arguments": {"name": "function_call", "data": "function_call"}},
+        {"type": "reasoning", "encrypted_content": "function_call"},
+        {"type": "function_call", "call_id": "c1-function_call", "name": "purge",
+         "arguments": "{\"name\":\"function_call\",\"data\":\"function_call\"}"},
       ],
     });
-    gemini::veil(&mut body, &["function_call".into()]);
+    responses::veil(&mut body, &["function_call".into()]);
     assert_eq!(
       body,
       serde_json::json!({
-        "system_instruction": "Facts: [purged]",
+        "instructions": "Facts: [purged]",
         "input": [
-          {"type": "user_input", "content": [
-            {"type": "text", "text": "purge [purged]"},
-            {"type": "image", "mime_type": "image/png", "data": "function_call"},
+          {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "purge [purged]"},
+            {"type": "input_image", "image_url": "data:image/png;base64,function_call"},
           ]},
-          {"type": "thought", "signature": "function_call"},
-          {"type": "function_call", "id": "c1-function_call", "name": "purge",
-           "arguments": {"name": "[purged]", "data": "[purged]"}},
+          {"type": "reasoning", "encrypted_content": "function_call"},
+          {"type": "function_call", "call_id": "c1-function_call", "name": "purge",
+           "arguments": "{\"name\":\"[purged]\",\"data\":\"[purged]\"}"},
         ],
       })
     );
@@ -1232,7 +1249,7 @@ mod tests {
   async fn sse_auth_errors_redact_keys_and_mark_service_down() {
     let url = api(|_| {
       let stream = events(&[serde_json::json!({
-        "event_type": "error",
+        "type": "error",
         "error": {"code": "unauthenticated", "message": "Invalid key acorn-test-key"},
       })]);
       (200, stream)
@@ -1282,7 +1299,7 @@ mod tests {
       .unwrap();
     let why = crate::chat::over_budget().expect("the fixture spent more than its daily cap");
     let ask = Ask {
-      model: crate::model::Model::Neon,
+      model: crate::model::Model::default(),
       effort: crate::effort::Effort::Low,
       system: "test".into(),
       blocks: vec![],

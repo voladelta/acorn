@@ -155,21 +155,45 @@ pub(crate) async fn post_json(
   timeout: Duration,
   cancel: &CancellationToken,
 ) -> Result<Value, String> {
+  post_body(
+    url,
+    key_header,
+    key,
+    key,
+    "application/json",
+    body.to_string().into_bytes(),
+    timeout,
+    cancel,
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn post_body(
+  url: &str,
+  key_header: &str,
+  header_value: &str,
+  secret: &str,
+  content_type: &str,
+  body: Vec<u8>,
+  timeout: Duration,
+  cancel: &CancellationToken,
+) -> Result<Value, String> {
   let req = Req {
     method: "POST".into(),
     url: url.into(),
     query: Vec::new(),
     headers: vec![
-      (key_header.into(), key.into()),
-      ("content-type".into(), "application/json".into()),
+      (key_header.into(), header_value.into()),
+      ("content-type".into(), content_type.into()),
     ],
-    body: Some(body.to_string().into_bytes()),
+    body: Some(body),
     timeout,
   };
   let bytes = read(
     request(&req, cancel)
       .await
-      .map_err(|err| err.replace(key, crate::ai::PURGED))?,
+      .map_err(|err| err.replace(secret, crate::ai::PURGED))?,
     cancel,
   )
   .await?;

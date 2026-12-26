@@ -913,10 +913,11 @@ impl Memory {
         Ok((r.get(0)?, r.get(1)?))
       })
       .unwrap_or_default();
-    (
-      effort.as_deref().and_then(Effort::parse),
-      model.as_deref().and_then(Model::parse).unwrap_or_default(),
-    )
+    let model = model
+      .as_deref()
+      .and_then(Model::parse)
+      .unwrap_or_else(|| crate::config::get().llm_model.clone());
+    (effort.as_deref().and_then(Effort::parse), model)
   }
 
   /// A message to an agent's log: its length read once, then counted.
@@ -1177,7 +1178,7 @@ mod tests {
   fn an_agents_log_is_read_within_bounds() {
     let dir = tempfile::tempdir().unwrap();
     let mut mem = Memory::load(dir.path()).unwrap();
-    let name = mem.agent_new(None, super::Model::Neon).unwrap();
+    let name = mem.agent_new(None, super::Model::default()).unwrap();
     let push = |mem: &mut Memory, kind, size: usize| mem.agent_push(&name, kind, &"x".repeat(size)).unwrap();
     push(&mut mem, Kind::User, 3000); // its task
     push(&mut mem, Kind::Acorn, 100);

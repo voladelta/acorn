@@ -3,19 +3,19 @@
 //! One way to call a model: a system prompt and a user message in; deltas
 //! (live pieces) and an entry per finished message out (`Event`). A call's
 //! `Handle` sends the agent a message at its next chance or stops it; its
-//! end holds those never taken (`End::left`). Gemini runs in our own
-//! loop (`agent`). A patient call (a summary's) asks again, AGAIN after
-//! each try nothing answered (the service down or refusing it, as when the
-//! API key's credit is gone), till one is answered or we stop it: an outage
-//! only delays it, and no summary is made of a failure that isn't its
-//! input's (`compactor`). A call that yields (an import's summary, naming
-//! its import) sends nothing while one that doesn't waits on its busy
-//! model, nor while another of its import's does (`pace`).
+//! end holds those never taken (`End::left`). The Responses API runs in
+//! our own loop (`agent`). A patient call (a summary's) asks again, AGAIN
+//! after each try nothing answered (the service down or refusing it, as
+//! when the API key's credit is gone), till one is answered or we stop it:
+//! an outage only delays it, and no summary is made of a failure that isn't
+//! its input's (`compactor`). A call that yields (an import's summary,
+//! naming its import) sends nothing while one that doesn't waits on its
+//! busy model, nor while another of its import's does (`pace`).
 
 pub mod agent;
 pub mod cache;
-pub mod gemini;
 pub mod pace;
+pub mod responses;
 
 use crate::effort::Effort;
 use crate::price::Usage;
