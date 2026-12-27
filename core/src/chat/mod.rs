@@ -55,13 +55,13 @@ Every message stays. Old days fold into short notes, recent ones stay sharp, and
 
 Three ways to start:
 
-- **Bring your past.** Say \"import my chats\" and I'll move your old Claude and ChatGPT history in.
-- **Hand me a job.** Plan the trip, untangle the spreadsheet, write the email you've been dodging. Big jobs I split between helpers who work side by side.
-- **Tell me what's true.** \"I'm vegetarian.\" \"Mom's birthday is May 3.\" I keep facts like these for good.
+- **Hand me a job.** Read a messy PDF, check three folders side by side, or split a big task across helpers you can steer mid-run.
+- **Tell me what's true — or wipe it.** Facts stay for good (\"Mom's birthday is May 3\"), pins stay front and center, and \"purge\" erases a pasted secret everywhere.
+- **Grow me to fit.** Put a task on a schedule (\"Every Monday at 8...\"), ask me to add a new specialist to your sidebar, or teach me a new skill or tool on the spot.
 
-For a hard call, Max is in the sidebar.
+Need a second opinion? Open Max in the sidebar, or tag `@Max` right here. For shortcuts and a few hidden tricks, open **Field guide** up top.
 
-Every oak was once a nut that held its ground. So: day one. What's on your mind?";
+Day one. What's on your mind?";
 
 /// A message logged: its pages [id, end).
 #[derive(Clone, Copy, Debug)]

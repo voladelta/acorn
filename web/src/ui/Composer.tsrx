@@ -48,7 +48,15 @@ export function Composer() @{
 
   useLayoutEffect(() => {
     void ui.draft;
+    void ui.draftSeq;
     void caret;
+    const sel = store.takeSelection();
+    if (sel && ref.current) {
+      ref.current.focus();
+      ref.current.setSelectionRange(sel[0], sel[1]);
+      setCaret(sel[1]);
+      return;
+    }
     const to = caretTo.current;
     if (to === null || !ref.current) return;
     caretTo.current = null;

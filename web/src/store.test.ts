@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { GROUPS, SURPRISES, selectSpan } from './guide.ts';
 import * as store from './store.ts';
 
 test('attachments report skipped files and preserve an empty selection', async () => {
@@ -62,4 +63,31 @@ test('attachments read supported files and report reader failures', async () => 
   } finally {
     globalThis.FileReader = original;
   }
+});
+
+test('field guide prefill sets draft, closes guide, and selects highlight span once', () => {
+  for (const s of SURPRISES) {
+    if (s.select) {
+      const [start, end] = selectSpan(s.prompt, s.select);
+      assert.equal(s.prompt.slice(start, end), s.select);
+    }
+  }
+  for (const g of GROUPS) {
+    for (const item of g.items) {
+      if (item.select) {
+        const [start, end] = selectSpan(item.prompt, item.select);
+        assert.equal(item.prompt.slice(start, end), item.select);
+      }
+    }
+  }
+
+  store.set({ guide: true, draft: '' });
+  const before = store.get().draftSeq;
+  store.prefill('Make me an editor called Vera', 'an editor called Vera');
+  assert.equal(store.get().guide, false);
+  assert.equal(store.get().draft, 'Make me an editor called Vera');
+  assert.equal(store.get().draftSeq, before + 1);
+  assert.deepEqual(store.takeSelection(), [8, 29]);
+  assert.equal(store.takeSelection(), null);
+  store.set({ draft: '' });
 });

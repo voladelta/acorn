@@ -9,24 +9,35 @@
 // back to your chat; Ctrl+Tab to the next tab; ⌘⇧F shows the overview,
 // and again the chat; ⌘B hides the sidebar, and again shows it.
 
-import { cn } from '@octanejs/shadcn/cn';
+import { mergeProps } from '@octanejs/base-ui/merge-props';
+import BookOpen from '@octanejs/lucide/icons/book-open';
+import { Button } from '@octanejs/shadcn/base-ui/Button';
 import { TooltipProvider } from '@octanejs/shadcn/base-ui/Tooltip';
+import { cn } from '@octanejs/shadcn/cn';
 import { useEffect } from 'octane';
 import * as model from '../model.ts';
 import * as store from '../store.ts';
 import { progressShow, useHint, usdShow } from '../text.ts';
 import { Chat } from './Chat.tsrx';
 import { Composer } from './Composer.tsrx';
+import { Guide } from './Guide.tsrx';
 import { MobileAssistants, Side, SideChip } from './Side.tsrx';
 import { Tip } from './Tip.tsrx';
+
+function typing(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return target.isContentEditable || target.tagName === 'TEXTAREA' || target.tagName === 'INPUT';
+}
 
 export function App() @{
   useEffect(() => store.start());
   useEffect(() => {
     const keys = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
-      if (e.key === 'Escape' && !e.defaultPrevented) store.back();
-      else if (e.ctrlKey && e.key === 'Tab') {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        if (store.get().guide) store.set({ guide: false });
+        else store.back();
+      } else if (e.ctrlKey && e.key === 'Tab') {
         e.preventDefault();
         store.nextTab();
       } else if (mod && e.shiftKey && e.key.toLowerCase() === 'f') {
@@ -35,6 +46,12 @@ export function App() @{
       } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         store.set({ side: !store.get().side });
+      } else if (mod && !e.shiftKey && e.key === '/') {
+        e.preventDefault();
+        store.set({ guide: !store.get().guide });
+      } else if (!mod && !e.altKey && e.key === '?' && !typing(e.target)) {
+        e.preventDefault();
+        store.set({ guide: !store.get().guide });
       } else return;
     };
     window.addEventListener('keydown', keys);
@@ -56,6 +73,7 @@ export function App() @{
         <Chat />
         <Footer />
       </main>
+      <Guide />
     </div>
   </TooltipProvider>
 }
@@ -74,6 +92,18 @@ function Header() @{
   <div class="shrink-0">
     <header class="relative z-20 flex h-[52px] items-center justify-center border-b border-border px-4 md:justify-between md:px-6">
       <MobileAssistants />
+
+      <div class="absolute right-3 md:hidden">
+        <Button
+          variant="ghost"
+          size="icon"
+          className="text-muted-foreground hover:text-foreground"
+          aria-label="Open field guide"
+          onClick={() => store.set({ guide: !store.get().guide })}
+        >
+          <BookOpen class="size-4" />
+        </Button>
+      </div>
 
       <div class="hidden min-w-0 items-center gap-3 md:flex">
         @if (!ui.side) {
@@ -121,15 +151,43 @@ function Header() @{
         }
         @if (today) {
           <Tip
-            tip={`${useHint(today)}\nToday's calls in this chat: replies, summaries, agents. Ask for usage to see more.`}
+            tip={`${useHint(today)}\nToday's calls in this chat: replies, summaries, agents. Click to ask for a breakdown.`}
             side="bottom"
             render={(p) => (
-              <span {...p} class="font-mono text-[11.5px] tabular-nums text-muted-foreground">
+              <button
+                {...mergeProps(p, {
+                  onClick: () => store.prefill('What did I spend this week?'),
+                })}
+                type="button"
+                class="cursor-pointer font-mono text-[11.5px] tabular-nums text-muted-foreground transition-colors hover:text-foreground"
+              >
                 {`${usdShow(today.usd)} today`}
-              </span>
+              </button>
             )}
           />
         }
+        <Tip
+          tip="Shortcuts & hidden tricks (⌘/)"
+          side="bottom"
+          render={(p) => (
+            <button
+              {...mergeProps(p, {
+                onClick: () => store.set({ guide: !store.get().guide }),
+              })}
+              type="button"
+              aria-expanded={ui.guide}
+              class={cn(
+                'flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-[12px] transition-colors',
+                ui.guide
+                  ? 'bg-muted text-foreground'
+                  : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground',
+              )}
+            >
+              <BookOpen class="size-3.5" />
+              <span>Field guide</span>
+            </button>
+          )}
+        />
       </div>
     </header>
 

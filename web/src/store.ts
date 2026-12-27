@@ -14,6 +14,7 @@
 // server is reached again.
 
 import { useSyncExternalStore } from 'octane';
+import { selectSpan } from './guide.ts';
 import * as link from './link.ts';
 import * as model from './model.ts';
 import type { Act, Model } from './model.ts';
@@ -42,9 +43,11 @@ export interface Ui {
   shown: string;
   working: Set<string>;
   side: boolean;
+  guide: boolean;
   down: string | null;
   toast: string | null;
   draft: string;
+  draftSeq: number;
   pics: Pic[];
   now: number;
 }
@@ -62,12 +65,30 @@ let ui: Ui = {
   shown: '',
   working: new Set(),
   side: !narrow(),
+  guide: false,
   down: null,
   toast: null,
   draft: '',
+  draftSeq: 0,
   pics: [],
   now: Date.now(),
 };
+
+let pendingSelection: [number, number] | null = null;
+
+/** Take any selection range queued by `prefill`, clearing it once read. */
+export function takeSelection(): [number, number] | null {
+  const next = pendingSelection;
+  pendingSelection = null;
+  return next;
+}
+
+/** Fill the composer with `text`, queue selection of `highlight` (or the end),
+ * and close the Field guide without sending automatically. */
+export function prefill(text: string, highlight?: string) {
+  pendingSelection = selectSpan(text, highlight);
+  set({ draft: text, draftSeq: ui.draftSeq + 1, guide: false });
+}
 
 const subs = new Set<() => void>();
 
