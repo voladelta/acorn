@@ -264,7 +264,7 @@ fn purge_unpurge_and_wal_erasure() {
 }
 
 #[test]
-fn oversized_summaries_are_bounded_in_storage_and_on_legacy_reads() {
+fn oversized_summaries_are_bounded_in_storage() {
   configured();
   let home = tempfile::tempdir().unwrap();
   let mut mem = Memory::load(home.path()).unwrap();
@@ -272,11 +272,10 @@ fn oversized_summaries_are_bounded_in_storage_and_on_legacy_reads() {
   let fits = "a".repeat(memory::NODE - 1);
   let oversized = format!("{fits}é");
   let leaf = Part::leaf(0);
-  mem.store(&[(leaf, oversized.clone())]).unwrap();
+  mem.store(&[(leaf, oversized)]).unwrap();
   let stored: String = mem.db.query_row("select text from nodes", [], |r| r.get(0)).unwrap();
   assert_eq!(stored, fits);
   assert_eq!(mem.view.size, fits.len());
-  mem.db.execute("update nodes set text = ?", [oversized]).unwrap();
   drop(mem);
   let mem = Memory::load(home.path()).unwrap();
   assert_eq!(mem.text(leaf), fits);
@@ -355,22 +354,9 @@ fn interrupted_message_and_agent_log() {
 }
 
 #[test]
-fn legacy_agent_schema_and_view_lines() {
+fn view_lines_show_unbuilt_messages_by_kind_and_text() {
   configured();
   let home = tempfile::tempdir().unwrap();
-
-  // an agent from before efforts were kept: its column added, at the run's
-  let old = home.path().join("chats/old");
-  std::fs::create_dir_all(&old).unwrap();
-  rusqlite::Connection::open(old.join("chat.db"))
-    .unwrap()
-    .execute_batch("create table agents (name text primary key) without rowid; insert into agents values ('Ann');")
-    .unwrap();
-  let was = Memory::load(&old).unwrap();
-  assert!(was.agent("Ann").is_some());
-  assert_eq!(was.agent_settings("Ann"), (None, acorn_core::model::Model::default()));
-
-  // a view's last lines: messages not summarized yet as their kind and text
   let mut thread = Memory::load(&home.path().join("chats/max/with/main")).unwrap();
   for (kind, text) in [
     (Kind::User, "first"),

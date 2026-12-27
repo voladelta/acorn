@@ -36,7 +36,6 @@ pub const ENDPOINT_VAR: &str = "ACORN_LLM_ENDPOINT";
 pub const KEY_VAR: &str = "ACORN_LLM_API_KEY";
 pub const MODEL_VAR: &str = "ACORN_LLM_MODEL";
 pub const EFFORT_VAR: &str = "ACORN_LLM_REASONING_EFFORT";
-const EXA_KEY_ALIAS: &str = "ACORN_EXA_API_KEY";
 /// The web server's token, when its host hands one in (`acorn-host`).
 pub const TOKEN_VAR: &str = "ACORN_TOKEN";
 
@@ -194,28 +193,20 @@ pub fn ocr_url(endpoint: &str) -> Option<String> {
 /// agent runs (`machine`): the LLM API key, Jev's, Exa's, the server's
 /// token, and each bridge's.
 pub fn hidden() -> Vec<&'static str> {
-  let mut all = vec![
-    KEY_VAR,
-    crate::decide::KEY_VAR,
-    crate::web::KEY_VAR,
-    EXA_KEY_ALIAS,
-    TOKEN_VAR,
-  ];
+  let mut all = vec![KEY_VAR, crate::decide::KEY_VAR, crate::web::KEY_VAR, TOKEN_VAR];
   all.extend(crate::bridge::all().iter().flat_map(|b| b.secrets()));
   all
 }
 
 /// A key by its variable's name: the environment, else config.json's
-/// lowercase key, read now. Exa also accepts ACORN_EXA_API_KEY.
+/// lowercase key, read now.
 pub fn secret(name: &str) -> Result<String, String> {
   secret_in(&get().dir, name)
 }
 
 fn secret_in(dir: &std::path::Path, name: &str) -> Result<String, String> {
-  let alias = (name == crate::web::KEY_VAR).then_some(EXA_KEY_ALIAS);
-  if let Some(key) = std::iter::once(name)
-    .chain(alias)
-    .find_map(|var| std::env::var(var).ok().filter(|k| !k.trim().is_empty()))
+  if let Ok(key) = std::env::var(name)
+    && !key.trim().is_empty()
   {
     return Ok(key.trim().to_string());
   }
@@ -317,8 +308,7 @@ mod tests {
         .env("ACORN_TEST_TOKEN_CHILD", "1")
         .env(KEY_VAR, "test-llm-key")
         .env(TOKEN_VAR, "test-server-token")
-        .env_remove(crate::web::KEY_VAR)
-        .env(EXA_KEY_ALIAS, "test-exa-key")
+        .env(crate::web::KEY_VAR, "test-exa-key")
         .env("ACORN_DIR", dir.path())
         .output()
         .unwrap();
@@ -335,7 +325,7 @@ mod tests {
     assert_eq!(secret(crate::web::KEY_VAR).unwrap(), "test-exa-key");
     let dir = tempfile::tempdir().unwrap();
     let ran = crate::machine::shell(
-      "if [ -n \"${ACORN_LLM_API_KEY+x}${ACORN_TOKEN+x}${ACORN_EXA_API_KEY+x}\" ]; then echo inherited; else echo absent; fi",
+      "if [ -n \"${ACORN_LLM_API_KEY+x}${ACORN_TOKEN+x}${EXA_API_KEY+x}\" ]; then echo inherited; else echo absent; fi",
       dir.path(),
       10_000.0,
       tokio_util::sync::CancellationToken::new(),

@@ -25,7 +25,6 @@ test('calls read as their tools', () => {
   assert.deepEqual([c.head, c.blocks[0].x], ['Count rows', 'print(#rows)']);
   assert.equal(parse('no call').name, '');
   assert.deepEqual(reportRead('[RedAnt]\ndone\n\nFull chat: unfold("RedAnt")'), ['RedAnt', 'done']);
-  assert.deepEqual(reportRead('[RedAnt]\ndone\n\nFull chat: zoom("RedAnt")'), ['RedAnt', 'done']);
 });
 
 test('results read as files', () => {

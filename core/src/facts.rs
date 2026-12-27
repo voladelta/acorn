@@ -45,11 +45,6 @@ fn db() -> Result<MappedMutexGuard<'static, Connection>> {
     let conn = Connection::open(dir.join("facts.db"))?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     conn.execute_batch(SCHEMA)?;
-    conn.execute(
-      "insert into facts_search (id, owner, subject, predicate, value)
-         select id, owner, subject, predicate, value from facts where not exists (select 1 from facts_search)",
-      [],
-    )?;
     *db = Some(conn);
   }
   Ok(MutexGuard::map(db, |db| db.as_mut().expect("opened")))

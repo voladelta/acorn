@@ -165,7 +165,6 @@ fn config(data: &Path) -> HostConfig {
     llm_model: setting("LLM_MODEL"),
     llm_reasoning_effort: setting("LLM_REASONING_EFFORT"),
     exa_key: env("EXA_API_KEY")
-      .or_else(|| env("ACORN_EXA_API_KEY"))
       .unwrap_or_else(|| {
         conf
           .get("exa_api_key")

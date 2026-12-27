@@ -39,8 +39,7 @@ export function reportRead(text: string): [string, string] | null {
   const name = rest.slice(0, close);
   if (!name || name.includes('\n')) return null;
   let body = rest.slice(close + 1).trim();
-  const ku = body.lastIndexOf('Full chat: unfold("');
-  const k = ku >= 0 ? ku : body.lastIndexOf('Full chat: zoom("');
+  const k = body.lastIndexOf('Full chat: unfold("');
   if (k >= 0 && body.slice(k).trimEnd().endsWith('")') && !body.slice(k).includes('\n')) {
     body = body.slice(0, k).trimEnd();
   }
@@ -87,8 +86,7 @@ function shown(name: string, x: Obj): [string, Code[]] {
       const p = str('file_path');
       return [p, diffBlock(p, str('old_string'), str('new_string'))];
     }
-    case 'unfold':
-    case 'zoom': {
+    case 'unfold': {
       const at = 'at' in x ? ` from char ${JSON.stringify(x.at)}` : '';
       return [msgShow(x.id, x.n) + at, []];
     }
@@ -100,9 +98,7 @@ function shown(name: string, x: Obj): [string, Code[]] {
       return [str('url'), []];
     case 'luau':
       return [str('description'), [{ k: '', x: str('code') }]];
-    case 'delegate':
-    case 'hire':
-    case 'spawn': {
+    case 'delegate': {
       const tasks = Array.isArray(x.tasks) ? x.tasks : [];
       const n = tasks.length;
       const effort = typeof x.effort === 'string' ? ` · ${x.effort}` : '';

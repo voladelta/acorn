@@ -25,7 +25,6 @@ import { Tip } from './Tip.tsrx';
 /** Each tool's emoji; any other's is 🔧. */
 const GLYPHS: Record<string, string> = {
   unfold: '🔍',
-  zoom: '🔍',
   date: '📅',
   list_skills: '🧰',
   load_skill: '🧰',
@@ -37,11 +36,8 @@ const GLYPHS: Record<string, string> = {
   web_fetch: '🔗',
   luau: '🌙',
   delegate: '🤖',
-  hire: '🤖',
-  spawn: '🤖',
   tell: '💬',
   fire: '✋',
-  stop: '✋',
   create_assistant: '🐿️',
   list_assistants: '👥',
   search_assistants: '👥',

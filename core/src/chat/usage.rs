@@ -31,15 +31,6 @@ fn read_chats(mut read: impl FnMut(&Connection) -> rusqlite::Result<()>) -> anyh
   Ok(())
 }
 
-/// A closed chat can predate either accounting table; do not migrate it.
-fn has(db: &Connection, table: &str) -> rusqlite::Result<bool> {
-  db.query_row(
-    "select exists(select 1 from sqlite_schema where type = 'table' and name = ?)",
-    [table],
-    |r| r.get(0),
-  )
-}
-
 /// Its tables in chat.db (the memory's, `memory`): each request its calls
 /// made, what each turn used, by its last message.
 pub(super) fn tables(db: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -135,11 +126,9 @@ fn daily(from: i64) -> anyhow::Result<u64> {
   let mut day = RwLockUpgradableReadGuard::upgrade(day);
   let mut micros = 0;
   read_chats(|db| {
-    if has(db, "uses")? {
-      micros += db.query_row("select coalesce(sum(micros), 0) from uses where at >= ?", [from], |r| {
-        r.get::<_, u64>(0)
-      })?;
-    }
+    micros += db.query_row("select coalesce(sum(micros), 0) from uses where at >= ?", [from], |r| {
+      r.get::<_, u64>(0)
+    })?;
     Ok(())
   })?;
   *day = Some((from, AtomicU64::new(micros)));
@@ -278,10 +267,7 @@ impl Chat {
 /// found a line or message and that didn't, searches with hits and
 /// without.
 fn memory_looks(db: &Connection, from: i64) -> rusqlite::Result<Vec<(String, [i64; 4])>> {
-  if !has(db, "looks")? {
-    return Ok(Vec::new());
-  }
-  let sql = "select date(at / 1000, 'unixepoch', 'localtime') day, sum(tool in ('unfold', 'zoom') and hits > 0), sum(tool in ('unfold', 'zoom') and hits = 0),
+  let sql = "select date(at / 1000, 'unixepoch', 'localtime') day, sum(tool = 'unfold' and hits > 0), sum(tool = 'unfold' and hits = 0),
             sum(tool = 'search' and hits > 0), sum(tool = 'search' and hits = 0) from looks where at >= ? group by day";
   db.prepare(sql).and_then(|mut q| {
     q.query_map([from], |r| {
@@ -293,9 +279,6 @@ fn memory_looks(db: &Connection, from: i64) -> rusqlite::Result<Vec<(String, [i6
 
 /// The last `days` days' use, by day (here) and kind, newest first.
 fn usage(db: &Connection, from: i64) -> rusqlite::Result<Vec<Usage>> {
-  if !has(db, "uses")? {
-    return Ok(Vec::new());
-  }
   let sql = "select date(at / 1000, 'unixepoch', 'localtime') day, kind, count(*), sum(input), sum(read), sum(output), sum(micros), max(at)
             from uses where at >= ? group by day, kind order by day desc, sum(micros) desc";
   db.prepare(sql).and_then(|mut q| {

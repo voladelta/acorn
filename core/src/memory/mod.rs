@@ -506,7 +506,6 @@ impl Memory {
       .execute("delete from msgs where log = '' and i >= ?", [mem.count])?;
     mem.hot_from = mem.hot_from.min(mem.count);
     mem.notes_cursor = mem.notes_cursor.min(mem.count);
-    mem.migrate_fts()?;
     mem.view = mem.opened(mem.view.high, mem.count, saved.as_ref().map(|s| &s.view));
     // Queue only missing leaves on load; upper merges are demanded lazily by `fit`.
     for i in 0..mem.count {
@@ -518,44 +517,6 @@ impl Memory {
     mem.fit(false);
     mem.save()?;
     Ok(mem)
-  }
-
-  /// Upgrade FTS5 indexes to Porter-stemmed unicode61 and ensure `search` +
-  /// `nodes_search` are populated (`user_version = 2`).
-  fn migrate_fts(&mut self) -> Result<()> {
-    let ver: u32 = self.db.query_row("pragma user_version", [], |r| r.get(0))?;
-    if ver < 2 {
-      let tx = self.db.transaction()?;
-      tx.execute_batch(
-        "drop trigger if exists search_add;
-         drop trigger if exists search_drop;
-         drop trigger if exists search_change;
-         drop table if exists search;
-         create virtual table search using fts5 (log unindexed, i unindexed, text, tokenize='porter unicode61');
-         create trigger search_add after insert on msgs begin
-           insert into search (log, i, text) values (new.log, new.i, new.text); end;
-         create trigger search_drop after delete on msgs begin
-           delete from search where log = old.log and i = old.i; end;
-         create trigger search_change after update of text on msgs begin
-           delete from search where log = old.log and i = old.i;
-           insert into search (log, i, text) values (new.log, new.i, new.text); end;
-         insert into search (log, i, text) select log, i, text from msgs;
-         delete from nodes_search;
-         insert into nodes_search (slot, text) select slot, text from nodes;",
-      )?;
-      tx.pragma_update(None, "user_version", 2)?;
-      tx.commit()?;
-    } else {
-      self.db.execute(
-        "insert into search (log, i, text) select log, i, text from msgs where not exists (select 1 from search)",
-        [],
-      )?;
-      self.db.execute(
-        "insert into nodes_search (slot, text) select slot, text from nodes where not exists (select 1 from nodes_search)",
-        [],
-      )?;
-    }
-    Ok(())
   }
 
   /// A view up to `end` as kept (none: the highest nodes built), caching
@@ -802,18 +763,13 @@ impl Memory {
     if let Some(text) = self.nodes.get(&part.slot()) {
       return Some(text.clone());
     }
-    let cap = node_cap(part.l);
     let mut q = self.db.prepare_cached("select text from nodes where slot = ?").ok()?;
-    q.query_row([part.slot()], |r| {
-      let mut text: String = r.get(0)?;
-      text.truncate(cut_at(&text, cap).len());
-      Ok(text)
-    })
-    .optional()
-    .unwrap_or_else(|err| {
-      eprintln!("memory: node {}/{}: {err}", part.l, part.i);
-      None
-    })
+    q.query_row([part.slot()], |r| r.get(0))
+      .optional()
+      .unwrap_or_else(|err| {
+        eprintln!("memory: node {}/{}: {err}", part.l, part.i);
+        None
+      })
   }
 
   /// The view under `part`, down from it, keeping the built nodes met:
