@@ -16,7 +16,12 @@ fn build(mem: &mut Memory) {
     let (free, jobs) = mem.starts();
     let jobs: Vec<_> = jobs
       .into_iter()
-      .map(|(p, text)| (p, memory::cut(&memory::flat(&text)).to_string()))
+      .map(|(p, text)| {
+        (
+          p,
+          memory::cut_at(&memory::flat(&text), memory::node_cap(p.l)).to_string(),
+        )
+      })
       .collect();
     if free.is_empty() && jobs.is_empty() {
       break;
@@ -26,8 +31,8 @@ fn build(mem: &mut Memory) {
     }
     mem.store(&free).unwrap();
     mem.store(&jobs).unwrap();
+    mem.fit(false);
   }
-  mem.fit(false);
 }
 
 /// A chat's wipe owed, done as the chat does it once idle and no purge
@@ -75,6 +80,7 @@ fn seed(dir: &std::path::Path) -> Memory {
       .unwrap();
   }
   mem.push(vec![Msg::new(Kind::Echo, "y".repeat(70_000))]).unwrap();
+  mem.demand_roots();
   build(&mut mem);
   mem
 }
@@ -97,7 +103,6 @@ fn compacted_views_cover_every_prefix_even_after_a_rewind() {
   let home = tempfile::tempdir().unwrap();
   let mut mem = Memory::load(home.path()).unwrap();
   mem.view.high = 1100;
-  mem.seen.high = 1100;
   mem
     .push(
       (0..16)
@@ -112,7 +117,8 @@ fn compacted_views_cover_every_prefix_even_after_a_rewind() {
   }
   mem.purge(None, 1).unwrap();
   build(&mut mem);
-  assert_prefix(mem.blocks(mem.count, &mem.seen.parts), mem.count);
+  let ctx = mem.compaction_blocks(Part::leaf(mem.count - 1));
+  assert!(!ctx.is_empty());
   drop(mem);
   let mem = Memory::load(home.path()).unwrap();
   for end in 0..=mem.count {
@@ -138,11 +144,21 @@ fn persistence_fts_search_and_unfold() {
   assert_eq!(mem.message(5).unwrap().text, format!("my key is {SECRET}"));
   assert_eq!(mem.node(Part::new(3, 0)).as_deref(), Some(top.as_str()));
 
-  // searched: the messages' words, newest first; a query FTS5 can't read, why
-  assert_eq!(
-    mem.search(memory::CHAT, "hunter2", 10),
-    format!("5|unii: my key is {SECRET}")
+  // searched: Porter-stemmed, hyphen-safe, BM25 relaxed fallback, newest-first option
+  let hit = mem.search(memory::CHAT, "hunter2", 10);
+  assert!(
+    hit.starts_with("5|") && hit.contains(&format!("unii: my key is {SECRET}")),
+    "{hit}"
   );
+  // hyphenated full secret token works cleanly without FTS5 operator errors
+  let hyphen_hit = mem.search(memory::CHAT, SECRET, 10);
+  assert!(hyphen_hit.starts_with("5|"), "{hyphen_hit}");
+  // Porter stemming: "messages" matches "message"
+  let stem_hit = mem.search(memory::CHAT, "messages", 3);
+  assert!(!stem_hit.starts_with("No message"), "{stem_hit}");
+  // unclosed quotes are sanitized instead of failing with FTS5 syntax error
+  let unclosed = mem.search(memory::CHAT, "\"hunter2", 10);
+  assert!(unclosed.starts_with("5|"), "{unclosed}");
   let ids: Vec<String> = mem
     .search(memory::CHAT, "message", 3)
     .lines()
@@ -154,12 +170,17 @@ fn persistence_fts_search_and_unfold() {
       .search(memory::CHAT, "nowhere", 10)
       .starts_with("No message matches")
   );
-  assert!(
-    mem
-      .search(memory::CHAT, "\"unclosed", 10)
-      .starts_with("Can't read the query")
-  );
   assert!(mem.unfold(4, 4, 0).starts_with("4+2|") && mem.unfold(3, 2, 0).starts_with("No line"));
+  // multi-level depth unfold expands 4+4 into 4 leaves in one call
+  let deep = mem.unfold_with(4, 4, 0, 2, 0);
+  assert_eq!(deep.lines().count(), 4, "{deep}");
+  assert!(deep.contains("4+1|") && deep.contains("7+1|"), "{deep}");
+  // around unfold returns neighboring messages in one call
+  let ctx = mem.unfold_with(5, 1, 0, 1, 1);
+  assert!(
+    ctx.contains("4+0|") && ctx.contains("5+0|") && ctx.contains("6+0|"),
+    "{ctx}"
+  );
   let looks: (i64, i64, i64, i64) = mem
     .db
     .query_row(
@@ -168,7 +189,7 @@ fn persistence_fts_search_and_unfold() {
       |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )
     .unwrap();
-  assert_eq!(looks, (4, 2, 2, 1), "each search and unfold logged with what it found");
+  assert_eq!(looks, (6, 5, 4, 3), "each search and unfold logged with what it found");
 }
 
 #[test]
@@ -204,6 +225,7 @@ fn purge_unpurge_and_wal_erasure() {
   assert!(said.starts_with("Unpurged message 5"), "{said}");
   assert_eq!(mem.message(5).unwrap().text, format!("my key is {SECRET}"));
   assert!(mem.node(Part::new(0, 5)).is_none() && mem.node(Part::new(3, 0)).is_none());
+  mem.demand_roots();
   build(&mut mem);
   assert!(mem.node(Part::new(0, 5)).is_some_and(|t| t.contains(SECRET)));
   assert!(mem.node(Part::new(3, 0)).is_some());
@@ -211,6 +233,7 @@ fn purge_unpurge_and_wal_erasure() {
   assert!(mem.unpurge(None, 5).unwrap().contains("isn't held"));
   mem.purge(None, 5).unwrap();
 
+  mem.demand_roots();
   build(&mut mem);
   assert!(
     mem.node(Part::new(3, 0)).is_some_and(|t| !t.contains(SECRET)),
@@ -364,4 +387,93 @@ fn legacy_agent_schema_and_view_lines() {
     ["1+1|user: is the deploy safe?", "2+1|unii: no: the key leaks"]
   );
   assert_eq!(thread.view_lines(usize::MAX).len(), 3);
+}
+
+#[test]
+fn hot_tail_hysteresis_lazy_merging_and_free_tool_leaves() {
+  configured();
+  let home = tempfile::tempdir().unwrap();
+  let mut mem = Memory::load(home.path()).unwrap();
+  // Push a huge Kind::Tool call: should compress deterministically with zero LLM jobs!
+  mem
+    .push(vec![
+      Msg::new(Kind::User, "check logs"),
+      Msg::new(Kind::Tool, format!("luau({{\"code\":\"{}\"}})", "x".repeat(2000))),
+      Msg::new(Kind::Acorn, "done"),
+    ])
+    .unwrap();
+  let (free, jobs) = mem.starts();
+  assert!(
+    jobs.is_empty(),
+    "short chat msgs and tool calls need zero LLM jobs: {jobs:?}"
+  );
+  assert_eq!(free.len(), 3);
+  mem.store(&free).unwrap();
+  // Lazy upper merging: with view well under 3/4 of high, no L1+ merges are started!
+  let (free2, jobs2) = mem.starts();
+  assert!(free2.is_empty() && jobs2.is_empty());
+  assert!(
+    mem.node(Part::new(1, 0)).is_none(),
+    "no eager L1 merge when view is small"
+  );
+
+  // Hot tail hysteresis: small chat stays at hot_from = 0
+  assert_eq!(mem.advance_hot(mem.count), 0);
+  // Push enough large turns to exceed HOT_HIGH (48 KB)
+  for k in 0..12 {
+    mem
+      .push(vec![
+        Msg::new(Kind::User, format!("turn {k} {}", "a".repeat(3000))),
+        Msg::new(Kind::Acorn, format!("reply {k} {}", "b".repeat(3000))),
+      ])
+      .unwrap();
+  }
+  build(&mut mem);
+  let shifted = mem.advance_hot(mem.count);
+  assert!(
+    shifted > 0 && shifted < mem.count,
+    "hot_from should advance to turn boundary: {shifted}"
+  );
+  // Subsequent call without pushing enough bytes keeps hot_from pinned for KV-cache stability!
+  assert_eq!(mem.advance_hot(mem.count), shifted);
+}
+
+#[test]
+fn memory_notebook_upsert_search_and_purge_erasure() {
+  configured();
+  let home = tempfile::tempdir().unwrap();
+  let dir = home.path().join("chats/notes");
+  let mut mem = Memory::load(&dir).unwrap();
+  mem
+    .push(vec![
+      Msg::new(Kind::User, "Staging database is on port 5433."),
+      Msg::new(Kind::Acorn, "Noted, port 5433."),
+      Msg::new(Kind::User, format!("Temp secret is {SECRET}.")),
+    ])
+    .unwrap();
+  mem
+    .apply_distill(
+      0,
+      3,
+      r#"[{"topic":"Staging DB","text":"PostgreSQL staging port is 5433."},{"topic":"Temp Secret","text":"Temp secret is hunter2-sk-live-0123456789."}]"#,
+    )
+    .unwrap();
+  assert!(mem.notes_prompt().unwrap().text.contains("staging db"));
+  assert_eq!(mem.search_notes("staging 5433", 5).len(), 1);
+  // Superseding update on the same topic replaces text cleanly
+  mem
+    .apply_distill(
+      3,
+      4,
+      r#"[{"topic":"staging db","text":"PostgreSQL staging moved to port 5434."}]"#,
+    )
+    .unwrap();
+  let prompt = mem.notes_prompt().unwrap().text;
+  assert!(prompt.contains("5434") && !prompt.contains("5433"), "{prompt}");
+  // Sweeping a secret removes the note and erases it from disk on wipe
+  assert_eq!(mem.sweep_notes(SECRET).unwrap(), 1);
+  assert!(mem.search_notes("hunter2", 5).is_empty());
+  mem.purge(None, 2).unwrap();
+  wipe(&mut mem);
+  assert!(!on_disk(&dir, SECRET), "purged secret erased from notes + FTS + WAL");
 }

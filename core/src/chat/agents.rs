@@ -240,12 +240,7 @@ impl Engine {
     match name {
       "unfold" => self.unfold(&input),
       "date" => Out::ok(self.lock().mem.date(num(&input, "id", u64::MAX))),
-      "search" => Out::ok(
-        self
-          .lock()
-          .mem
-          .search(memory::CHAT, &str("query"), num(&input, "n", 10) as usize),
-      ),
+      "search" => Out::ok(self.search_tool(&input)),
       "list_skills" => {
         Out::ok(crate::skills::list_for(&crate::skills::roots(&cwd, &str("dir")), &str("task"), &cancel).await)
       }
@@ -308,8 +303,9 @@ impl Engine {
     }
   }
 
-  /// A line of the chat opened (a message whole, with its images), an
-  /// agent's log, or a thread with another assistant.
+  /// A line of the chat opened (a message whole with optional surrounding
+  /// context `around`, or multi-level summary expansion `depth`), an agent's
+  /// log, or a thread with another assistant.
   fn unfold(&self, input: &Value) -> Out {
     let at = num(input, "at", 0) as usize;
     if let Some(lines) = input["id"].as_str().and_then(|name| self.thread_lines(name)) {
@@ -318,6 +314,8 @@ impl Engine {
     }
     let mut chat = self.lock();
     let n = num(input, "n", 1);
+    let depth = num(input, "depth", 1) as u32;
+    let around = num(input, "around", 0);
     match &input["id"] {
       Value::String(id) if names_agent(id) => {
         let log = chat.mem.agent_show(id);
@@ -329,9 +327,121 @@ impl Engine {
         let imgs = if n == 1 && at == 0 { chat.mem.images(id) } else { vec![] };
         Out {
           imgs,
-          ..Out::ok(chat.mem.unfold(id, n, at))
+          ..Out::ok(chat.mem.unfold_with(id, n, at, depth, around))
         }
       }
+    }
+  }
+
+  /// Unified hybrid search across facts, memory notebook, verbatim chat
+  /// messages, tree summaries, and agent logs.
+  fn search_tool(&self, input: &Value) -> String {
+    let query = text(input, "query");
+    if query.is_empty() {
+      return "Give query: words, names, or IDs to search for.".into();
+    }
+    let scope = match text(input, "scope").to_lowercase().as_str() {
+      "facts" => "facts",
+      "notes" => "notes",
+      "chat" | "messages" => "chat",
+      "summaries" | "tree" => "summaries",
+      "agents" => "agents",
+      _ => "all",
+    };
+    let n = (num(input, "n", 10) as usize).clamp(1, memory::HITS);
+    let kind_filter = memory::KindFilter::parse(&text(input, "kind"));
+    let since_str = text(input, "since");
+    let until_str = text(input, "until");
+    let sort = memory::Sort::parse(&text(input, "sort"));
+
+    let chat = self.lock();
+    let me_id = chat.me.id.clone();
+    let opts = memory::SearchOpts {
+      kind: kind_filter,
+      since: (!since_str.is_empty()).then_some(since_str.as_str()),
+      until: (!until_str.is_empty()).then_some(until_str.as_str()),
+      sort,
+      limit: n,
+    };
+
+    let want = |s: &str| scope == "all" || scope == s;
+    let mut sections: Vec<String> = Vec::new();
+    let mut total_hits = 0usize;
+
+    let format_hits = |hits: &[memory::Hit]| -> String {
+      hits
+        .iter()
+        .map(|h| format!("{}|{}", h.label, h.snippet))
+        .collect::<Vec<_>>()
+        .join("\n")
+    };
+
+    if want("facts") {
+      let hits = crate::facts::search(&me_id, &query, n);
+      total_hits += hits.len();
+      if !hits.is_empty() {
+        sections.push(if scope == "facts" {
+          format_hits(&hits)
+        } else {
+          format!("## Facts\n{}", format_hits(&hits))
+        });
+      }
+    }
+    if want("notes") {
+      let hits = chat.mem.search_notes(&query, n);
+      total_hits += hits.len();
+      if !hits.is_empty() {
+        sections.push(if scope == "notes" {
+          format_hits(&hits)
+        } else {
+          format!("## Memory Notebook\n{}", format_hits(&hits))
+        });
+      }
+    }
+    if want("chat") {
+      let (hits, relaxed) = chat.mem.search_log(memory::CHAT, &query, &opts);
+      total_hits += hits.len();
+      if !hits.is_empty() {
+        let head = if relaxed {
+          "## Chat messages (relaxed match)"
+        } else {
+          "## Chat messages"
+        };
+        sections.push(if scope == "chat" {
+          format_hits(&hits)
+        } else {
+          format!("{head}\n{}", format_hits(&hits))
+        });
+      }
+    }
+    if want("summaries") {
+      let hits = chat.mem.search_summaries(&query, n);
+      total_hits += hits.len();
+      if !hits.is_empty() {
+        sections.push(if scope == "summaries" {
+          format_hits(&hits)
+        } else {
+          format!("## Summaries\n{}", format_hits(&hits))
+        });
+      }
+    }
+    if want("agents") {
+      let hits = chat.mem.search_agents(&query, n);
+      total_hits += hits.len();
+      if !hits.is_empty() {
+        sections.push(if scope == "agents" {
+          format_hits(&hits)
+        } else {
+          format!("## Agents\n{}", format_hits(&hits))
+        });
+      }
+    }
+
+    chat.mem.look("search", total_hits);
+    if sections.is_empty() {
+      "No matches.".into()
+    } else {
+      sections.join("\n\n")
     }
   }
 
@@ -645,12 +755,13 @@ impl Engine {
     Some(format!("{}\n{}", thread_head(&asks.name), lines.join("\n")))
   }
 
-  /// The chat's view, pins and whole tail; else why there is
-  /// none (work stopped).
+  /// The chat's view, durable memory (facts, memory notebook, pins) and whole
+  /// tail; else why there is none (work stopped).
   async fn view(&self, halt: &CancellationToken) -> Result<View, String> {
     let from = {
-      let chat = self.lock();
-      chat.mem.whole(chat.mem.first(0, crate::memory::Side::Chat))
+      let mut chat = self.lock();
+      let count = chat.mem.count;
+      chat.mem.advance_hot(count)
     };
     if !self.settle(from, halt).await {
       return Err("Stopped.".into());
@@ -658,7 +769,7 @@ impl Engine {
     let chat = self.lock();
     let latest = super::turns::latest(&chat.mem, from, &[]);
     let mut blocks = chat.mem.view_blocks(from);
-    blocks.extend(super::turns::pinned(&chat.mem, from));
+    blocks.extend(super::turns::durable_memory(&chat, from));
     if !latest.text.is_empty() {
       blocks.push(Block::new(latest.text, true));
     }
@@ -764,7 +875,7 @@ impl Chat {
   fn agent_ask(&self, name: &str) -> Option<ai::Ask> {
     let agent = self.agents.get(name)?;
     let log = Block::new(self.mem.agent_reads(name), true);
-    let system = tools::system(&(tools::sub(&self.me.work()) + &crate::facts::prompt(&self.me.id)));
+    let system = tools::system(&tools::sub(&self.me.work()));
     let effort = agent
       .effort
       .or(config::get().agents)
@@ -886,15 +997,15 @@ mod tests {
   #[test]
   fn requested_model_defaults_to_configured_model_and_accepts_any_non_empty_id() {
     use serde_json::json;
-    assert_eq!(requested_model(&Value::Null).ok(), Some(config::get().llm_model.clone()));
+    assert_eq!(
+      requested_model(&Value::Null).ok(),
+      Some(config::get().llm_model.clone())
+    );
     assert_eq!(
       requested_model(&json!("deepseek-v4-pro")).ok(),
       Some(Model::new("deepseek-v4-pro"))
     );
-    assert_eq!(
-      requested_model(&json!("  gpt-5  ")).ok(),
-      Some(Model::new("gpt-5"))
-    );
+    assert_eq!(requested_model(&json!("  gpt-5  ")).ok(), Some(Model::new("gpt-5")));
     assert!(requested_model(&json!("")).is_err());
     assert!(requested_model(&json!("   ")).is_err());
   }

@@ -1,57 +1,45 @@
 //! Memory
 //! ======
-//! The chat, kept forever, and the view of it every call sees. Sizes are
+//! The chat, kept forever, and the layered view every call sees. Sizes are
 //! bytes of UTF-8. A message is logged in pages (`clip::CAP` characters,
 //! PICS images).
 //!
-//! Over the messages grows a binary tree: node (0,i) is message i (or the
-//! line it was logged with) in at most NODE bytes, node (l,i) merges
-//! (l-1,2i) and (l-1,2i+1). A source that fits is its node; else a
-//! compaction writes it (`compactor`). Nodes of imported messages are a
-//! side of their own (side 1; the chat's turns don't wait on them), held
-//! as the user says (`hold`: a pause).
+//! Over the messages grows a lazy binary tree: node (0,i) is message i (or the
+//! line it was logged with) in at most `node_cap(0)` bytes, node (l,i) merges
+//! (l-1,2i) and (l-1,2i+1) in at most `node_cap(l)` bytes (scaling gently with
+//! level so deep summaries keep key entities and topics). A source that fits
+//! (or a `tool` invocation) is summarized deterministically with zero LLM
+//! calls; else a compaction call writes it (`compactor`). Upper merges (`l>0`)
+//! are built lazily only when `view` approaches `high` or Overview demands
+//! roots, cutting compaction calls roughly in half.
 //!
-//! A view lists nodes covering the chat to its end, oldest first; each
-//! message it reaches appends its node. Past `high` bytes, a batch merges
-//! the adjacent siblings whose parent is built and most due (oldest since
-//! its last message, to the view's end, in halves: detail fades with age)
-//! down to half, so a view changes only at its end between batches. Two,
-//! each on its own: the chat's (turns'), to the last message, and the
-//! compactions' (`seen`), grown to the first missing leaf of the sides
-//! that build. If that frontier retreats, calls read only its prefix.
-//! A call gets one in BLOCK-line blocks, the last whole one marked for the
-//! cache (`ai`).
+//! Working memory stays smooth via a sticky hot verbatim tail (`hot_from`):
+//! messages `hot_from..count` go whole to the model, and `hot_from` only
+//! batch-advances when the tail crosses `HOT_HIGH` (down to `HOT_LOW`),
+//! capped by already-built chat leaves so turns never block waiting for
+//! summaries and both `<chat>` and `latest` stay KV-cache-friendly.
 //!
-//! Files: chat.db (SQLite, WAL) holds the messages (`msgs`, log ''), each
-//! agent's log (`msgs`, log its name) and effort (`agents`), the nodes by
-//! slot (`nodes`), the views, the pins and what ran (`state`,
-//! written over), a full-text index of the messages' texts (`search`,
-//! FTS5), kept by triggers on `msgs`, so no write can leave it behind, and
-//! what each unfold and search found (`looks`: how many hits, when).
-//! Pages `more` after the last that isn't are not in the chat. Memory
-//! holds only the views' nodes and those built above them; any other row
-//! is read as needed. Images are in docs/images/ by their hash.
+//! Durable semantic memory (`notes`) auto-distills entity/topic notes from
+//! substantive turns as they age past `hot_from`, indexed by Porter-stemmed
+//! FTS5 alongside `msgs` and `nodes`.
 //!
-//! A purge erases a message (a secret pasted in): at once, its text and
-//! images and every node built from it, so no call sees it again; its node
-//! and those above build anew without it. Other nodes built while its
-//! summary was in the compactions' view may still echo it. Its text and
-//! images are held GRACE (`held`), so an unpurge can bring them back; then
-//! a wipe deletes them and rewrites the file (`erase`), as old bytes stay
-//! in chat.db's pages till then. The wipe is owed in a marker file (WIPE)
-//! till done, and run by the chat once idle and nothing held is in its
-//! GRACE, as it holds up every write while it runs. Copies the disk itself
-//! keeps (APFS snapshots, the SSD) are beyond Acorn's reach.
+//! Files: chat.db (SQLite, WAL) holds `msgs`, `nodes`, `agents`, `state`,
+//! `import_batch`, `looks`, `notes`, `held`, and FTS5 indexes (`search`,
+//! `nodes_search`, `notes_search`). Images live in docs/images/ by hash.
 
 mod images;
 mod import;
+mod notes;
 mod pins;
 mod purge;
+mod search;
 mod view;
 
 pub use images::{IMAGES_ARE, image_add, image_for_model, image_kind, is_image, media_add, media_kind};
+pub use notes::{DISTILL_PROMPT, Distill, NOTE_BATCH, NOTES_BUDGET, Note};
 pub use pins::{PINS, head};
 pub use purge::{GRACE, erase, wipe};
+pub use search::{CompiledQuery, Hit, KindFilter, SearchOpts, Sort, compile_fts};
 
 use crate::clip;
 use crate::effort::Effort;
@@ -68,15 +56,27 @@ use std::path::{Path, PathBuf};
 // Constants
 // =========
 
+/// Base leaf node capacity in UTF-8 bytes.
 pub const NODE: usize = 512;
-pub const JOBS: usize = 64;
-/// The compactions' view merges past this (16-32 KB).
-const SEEN: usize = 32_000;
+/// Concurrent compaction jobs per side (kept moderate to avoid provider 429s).
+pub const JOBS: usize = 10;
+/// Compactor sliding context budget for L0 leaves (enough to resolve pronouns
+/// like "it"/"that" without paying 2k input tokens per compaction; L1+ merges
+/// are self-contained and need no `<chat>` prefix).
+const SEEN: usize = 2_000;
 const BLOCK: usize = 4;
+const COMPACT_ALIGN: usize = 8;
+
+/// Sticky hot verbatim tail hysteresis bounds (bytes): turns keep recent
+/// messages whole without shifting `hot_from` until `HOT_HIGH`, then advance
+/// in one batch down to `HOT_LOW`.
+pub const HOT_HIGH: usize = 48_000;
+pub const HOT_LOW: usize = 16_000;
 
 /// A request's images: 20 at full size, each IMAGE bytes at most; PIXELS,
 /// the most decoded: a larger image goes as is.
 pub const PICS: usize = 20;
+const HOT_PICS: usize = PICS / 2;
 const FIT: f64 = 1568.0;
 const IMAGE: usize = 1 << 20;
 const PIXELS: u64 = 1 << 28;
@@ -90,6 +90,19 @@ pub const CHAT: &str = "";
 /// A wipe owed: this file in the chat's dir.
 const WIPE: &str = "chat.db.wipe";
 
+/// Level-scaled byte cap: L0 = 512 B, L1 = 640 B, ..., L4 = 1024 B, L8+ = 1536 B.
+/// Every binary merge still compresses by ~40-50% while preserving far more entities.
+pub const fn node_cap(level: u32) -> usize {
+  let clamped = if level > 8 { 8 } else { level };
+  NODE + (clamped as usize) * 128
+}
+
+/// Target byte limit asked of the compactor for level `level` (leaving 25%
+/// headroom so fast non-reasoning compactions land under `node_cap` on try 1).
+pub const fn node_aim(level: u32) -> usize {
+  node_cap(level) * 3 / 4
+}
+
 const SCHEMA: &str = "pragma journal_mode = wal; pragma synchronous = normal; pragma secure_delete = on;
 create table if not exists msgs (log text not null, i integer not null, kind text not null, text text not null, date text not null,
     images text not null, imported integer not null, line text, more integer not null, size integer not null, primary key (log, i)) without rowid;
@@ -99,31 +112,41 @@ create table if not exists state (id integer primary key check (id = 1), json te
 create table if not exists import_batch (id integer primary key check (id = 1), a integer not null, b integer not null,
     said integer not null, spent real not null, paused integer not null);
 create table if not exists looks (at integer not null, tool text not null, hits integer not null);
-create virtual table if not exists search using fts5 (log unindexed, i unindexed, text);
+create virtual table if not exists search using fts5 (log unindexed, i unindexed, text, tokenize='porter unicode61');
 create trigger if not exists search_add after insert on msgs begin
     insert into search (log, i, text) values (new.log, new.i, new.text); end;
 create trigger if not exists search_drop after delete on msgs begin
     delete from search where log = old.log and i = old.i; end;
 create trigger if not exists search_change after update of text on msgs begin
     delete from search where log = old.log and i = old.i;
-    insert into search (log, i, text) values (new.log, new.i, new.text); end;";
+    insert into search (log, i, text) values (new.log, new.i, new.text); end;
+create virtual table if not exists nodes_search using fts5 (slot unindexed, text, tokenize='porter unicode61');
+create trigger if not exists nodes_search_add after insert on nodes begin
+    insert into nodes_search (slot, text) values (new.slot, new.text); end;
+create trigger if not exists nodes_search_drop after delete on nodes begin
+    delete from nodes_search where slot = old.slot; end;
+create trigger if not exists nodes_search_change after update of text on nodes begin
+    delete from nodes_search where slot = old.slot;
+    insert into nodes_search (slot, text) values (new.slot, new.text); end;";
+
 /// The most hits a search gives.
 pub const HITS: usize = 50;
 
 /// A compaction's task, before its <input>: one message to compress
-/// (level 0), or two lines to merge. The ruler, not a sample line: the
-/// compactor copied a sample's content.
+/// (level 0), or two lines to merge.
 fn leaf_task(id: u64) -> String {
+  let aim = node_aim(0);
+  let words = aim / 8;
   format!(
-    "Compaction: compress message {id} into one line of at most {AIM} bytes\n(about 60 words), the length of this ruler:\n{}\n<input>\n",
-    "-".repeat(AIM)
+    "Compress message {id} into ONE dense line under {aim} bytes (~{words} words).\nDrop greetings, pleasantries, filler, and anecdotes; keep every distinct topic, entity, name, number, ID, date, path, port, price, decision and rule verbatim in compact `topic: key values` style.\n<input>\n"
   )
 }
 
-fn merge_task(a: &str, b: &str, id: u64, end: u64) -> String {
+fn merge_task(level: u32, a: &str, b: &str, id: u64, end: u64) -> String {
+  let aim = node_aim(level);
+  let words = aim / 8;
   format!(
-    "Compaction: merge lines {a} and {b}, adjacent, into one line of at most\n{AIM} bytes (about 60 words), the length of this ruler:\n{}\n<chat> may hold their messages, {id} to {end}, in more detail: take details\nof them from there too.\n<input>\n",
-    "-".repeat(AIM)
+    "Merge lines {a} and {b} (messages {id}..={end}) into ONE compact line STRICTLY UNDER {aim} bytes (~{words} words total).\nDrop greetings, welcome banners, filler, and backstory/reasons; compress EACH topic from BOTH lines into a terse `topic: exact values` note separated by `; ` (e.g. `deploy: fly kestrel-api ams /healthz; staging DB: staging-db.internal:5433 kestrel_staging`). Cover EVERY topic from BOTH halves so nothing at the end gets cut off.\n<input>\n"
   )
 }
 
@@ -300,55 +323,24 @@ struct Kept {
   batch: bool,
 }
 
-impl Kept {
-  fn end(&self) -> u64 {
-    self.parts.last().map_or(0, |&(l, i)| Part::new(l, i).span().1 + 1)
-  }
-}
-
 /// What ran: the chat's turn, the agents at work.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "WorkAs")]
 pub struct Work {
+  #[serde(default)]
   pub turn: bool,
+  #[serde(default)]
   pub agents: Vec<String>,
 }
 
-/// Work as saved: now, or before, as names, the turn among them as
-/// "your turn" (or "Acorn's turn", before that).
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum WorkAs {
-  Names(Vec<String>),
-  Work {
-    #[serde(default)]
-    turn: bool,
-    #[serde(default)]
-    agents: Vec<String>,
-  },
-}
-
-impl From<WorkAs> for Work {
-  fn from(w: WorkAs) -> Work {
-    match w {
-      WorkAs::Work { turn, agents } => Work { turn, agents },
-      WorkAs::Names(names) => {
-        let (turns, agents): (Vec<String>, Vec<String>) =
-          names.into_iter().partition(|n| n == "your turn" || n == "Acorn's turn");
-        Work {
-          turn: !turns.is_empty(),
-          agents,
-        }
-      }
-    }
-  }
-}
-
-/// The state row: the chat's view, the compactions', the pins and work.
+/// The state row: the chat's view, sticky hot tail cursor, note distiller
+/// cursor, pins and work.
 #[derive(Serialize, Deserialize, Default)]
 struct Saved {
   view: Kept,
-  seen: Kept,
+  #[serde(default)]
+  hot_from: u64,
+  #[serde(default)]
+  notes_cursor: u64,
   #[serde(default)]
   pins: Vec<u64>,
   #[serde(default)]
@@ -371,30 +363,25 @@ impl Side {
   }
 }
 
-/// The chat's memory. db: chat.db, shared with `chat::usage`; count: the
-/// pages logged whole; open: those after, not whole yet; pins: the
-/// messages pinned (`pins`), in order; work: what ran, as last saved;
-/// nodes: the texts of the views' nodes built and of those above them, by
-/// slot;
-/// agents: their logs' lengths; ready: the nodes not built whose halves
-/// are, by side and level, in order; busy: nodes building, by slot, with
-/// their side; sides: the side by the last message of nodes not built;
-/// paused: the import's side is held by request; made: nodes built since
-/// last drained; fitted: the views were fit since last drained; age: the
-/// chat's purges so far (a node a call began before one is not stored);
-/// purged, wiped: the purges so far, those a wipe has erased from the file
-/// (owed: purged > wiped); wipe: where the wipe of those owed is.
+/// The chat's memory.
 pub struct Memory {
   pub dir: PathBuf,
   pub db: Connection,
   pub count: u64,
   pub open: u64,
+  /// Sticky start of the hot verbatim tail (`hot_from..count`).
+  pub hot_from: u64,
+  /// Message index up to which durable memory notes have been distilled.
+  pub notes_cursor: u64,
+  /// Explicit state machine for background note distillation.
+  pub distill: Distill,
   pub(crate) pins: Vec<u64>,
   pub work: Work,
   nodes: HashMap<u64, String>,
   agents: HashMap<String, u64>,
   pub view: View,
-  pub seen: View,
+  /// Upper-level node slots explicitly demanded (by view pressure or Overview).
+  demanded: HashSet<u64>,
   ready: [Vec<BTreeSet<u64>>; 2],
   pub busy: HashMap<u64, Side>,
   sides: HashMap<u64, Side>,
@@ -428,6 +415,7 @@ impl Memory {
     db.busy_timeout(std::time::Duration::from_secs(600))?;
     db.execute_batch(SCHEMA)?;
     purge::tables(&db)?;
+    notes::tables(&db)?;
     for column in ["effort", "model"] {
       let exists: bool = db.query_row(
         "select exists (select 1 from pragma_table_info('agents') where name = ?)",
@@ -438,16 +426,15 @@ impl Memory {
         db.execute(&format!("alter table agents add column {column} text"), [])?;
       }
     }
-    db.execute(
-      "insert into search (log, i, text) select log, i, text from msgs where not exists (select 1 from search)",
-      [],
-    )?;
     let saved = saved(&db);
     let mut mem = Memory {
       dir: dir.to_path_buf(),
       db,
       count: 0,
       open: 0,
+      hot_from: 0,
+      notes_cursor: 0,
+      distill: Distill::Idle,
       pins: Vec::new(),
       work: Work::default(),
       nodes: HashMap::new(),
@@ -456,10 +443,7 @@ impl Memory {
         high: config::get().view,
         ..View::default()
       },
-      seen: View {
-        high: SEEN,
-        ..View::default()
-      },
+      demanded: HashSet::new(),
       ready: [Vec::new(), Vec::new()],
       busy: HashMap::new(),
       sides: HashMap::new(),
@@ -473,6 +457,8 @@ impl Memory {
       wipe: Wipe::Idle,
     };
     if let Some(s) = &saved {
+      mem.hot_from = s.hot_from;
+      mem.notes_cursor = s.notes_cursor;
       mem.pins.clone_from(&s.pins);
       mem.work.clone_from(&s.work);
     }
@@ -487,24 +473,63 @@ impl Memory {
     mem
       .db
       .execute("delete from msgs where log = '' and i >= ?", [mem.count])?;
+    mem.hot_from = mem.hot_from.min(mem.count);
+    mem.notes_cursor = mem.notes_cursor.min(mem.count);
     mem.migrate_import()?;
+    mem.migrate_fts()?;
     mem.view = mem.opened(mem.view.high, mem.count, saved.as_ref().map(|s| &s.view));
-    let seen_end = saved.as_ref().map_or(mem.count, |s| s.seen.end().min(mem.count));
-    mem.seen = mem.opened(SEEN, seen_end, saved.as_ref().map(|s| &s.seen));
-    for part in roots(mem.count)
-      .into_iter()
-      .flat_map(|p| mem.todo(p))
-      .collect::<Vec<_>>()
-    {
-      mem.ready(part, true);
+    // Queue only missing leaves on load; upper merges are demanded lazily by `fit`.
+    for i in 0..mem.count {
+      let leaf = Part::leaf(i);
+      if !mem.built(leaf) && mem.node(leaf).is_none() {
+        mem.ready(leaf, true);
+      }
     }
     mem.fit(false);
     mem.save()?;
     Ok(mem)
   }
 
+  /// Upgrade FTS5 indexes to Porter-stemmed unicode61 and ensure `search` +
+  /// `nodes_search` are populated (`user_version = 2`).
+  fn migrate_fts(&mut self) -> Result<()> {
+    let ver: u32 = self.db.query_row("pragma user_version", [], |r| r.get(0))?;
+    if ver < 2 {
+      let tx = self.db.transaction()?;
+      tx.execute_batch(
+        "drop trigger if exists search_add;
+         drop trigger if exists search_drop;
+         drop trigger if exists search_change;
+         drop table if exists search;
+         create virtual table search using fts5 (log unindexed, i unindexed, text, tokenize='porter unicode61');
+         create trigger search_add after insert on msgs begin
+           insert into search (log, i, text) values (new.log, new.i, new.text); end;
+         create trigger search_drop after delete on msgs begin
+           delete from search where log = old.log and i = old.i; end;
+         create trigger search_change after update of text on msgs begin
+           delete from search where log = old.log and i = old.i;
+           insert into search (log, i, text) values (new.log, new.i, new.text); end;
+         insert into search (log, i, text) select log, i, text from msgs;
+         delete from nodes_search;
+         insert into nodes_search (slot, text) select slot, text from nodes;",
+      )?;
+      tx.pragma_update(None, "user_version", 2)?;
+      tx.commit()?;
+    } else {
+      self.db.execute(
+        "insert into search (log, i, text) select log, i, text from msgs where not exists (select 1 from search)",
+        [],
+      )?;
+      self.db.execute(
+        "insert into nodes_search (slot, text) select slot, text from nodes where not exists (select 1 from nodes_search)",
+        [],
+      )?;
+    }
+    Ok(())
+  }
+
   /// A view up to `end` as kept (none: the highest nodes built), caching
-  /// every built node past `end` so later `reach` and `merge` see it.
+  /// every built node met.
   fn opened(&mut self, high: usize, end: u64, kept: Option<&Kept>) -> View {
     let keys: Option<HashSet<u64>> = kept.map(|k| k.parts.iter().map(|&(l, i)| Part::new(l, i).slot()).collect());
     let parts: Vec<Part> = roots(self.count)
@@ -529,7 +554,8 @@ impl Memory {
     };
     let saved = Saved {
       view: kept(&self.view),
-      seen: kept(&self.seen),
+      hot_from: self.hot_from,
+      notes_cursor: self.notes_cursor,
       pins: self.pins.clone(),
       work: self.work.clone(),
     };
@@ -616,10 +642,10 @@ impl Memory {
   }
 
   /// The first message, from `from` on, from which those to the end go
-  /// whole in a call: the view's HIGH bytes, PICS images (the last
-  /// always).
+  /// whole in a call: within `self.view.high` bytes and `PICS` images (the
+  /// last always).
   pub fn whole(&self, from: u64) -> u64 {
-    let high = config::get().view;
+    let high = self.view.high;
     let (mut size, mut pics) = (0, 0);
     let mut k = self.count;
     while k > from {
@@ -632,6 +658,93 @@ impl Memory {
       k -= 1;
     }
     k
+  }
+
+  /// Hysteresis bounds for the sticky hot verbatim tail (`(low, high)` bytes).
+  fn hot_bounds(&self) -> (usize, usize) {
+    let high = HOT_HIGH.min(self.view.high / 4).max(2048);
+    let low = HOT_LOW.min(high / 2).max(1024);
+    (low, high)
+  }
+
+  /// Sticky hot verbatim tail cursor for a turn whose new messages start at
+  /// `before` (`before <= count`). Keeps `hot_from` stationary while the
+  /// prior verbatim tail stays within `HOT_HIGH` / `HOT_PICS` (giving ~100%
+  /// KV-cache reuse across turns), then advances in one batch down to
+  /// `HOT_LOW` (snapping to turn boundaries, capped by already-built chat
+  /// leaves so turns never stall on background compaction unless the total
+  /// tail exceeds the hard `view.high` / `PICS` ceiling).
+  pub fn advance_hot(&mut self, before: u64) -> u64 {
+    let before = before.min(self.count);
+    let mut cur = self.hot_from.min(before);
+    // Hard safety ceiling: total tail `cur..count` must fit in `view.high` & `PICS`.
+    let hard = self.whole(cur);
+    if hard > cur {
+      self.hot_from = hard;
+      let _ = self.save();
+      return self.hot_from;
+    }
+    let (hot_low, hot_high) = self.hot_bounds();
+    let (mut prior_bytes, mut prior_pics) = (0usize, 0usize);
+    for i in cur..before {
+      if let Some(m) = self.message(i) {
+        prior_bytes += m.size;
+        prior_pics += m.images.len();
+      }
+    }
+    if prior_bytes <= hot_high && prior_pics <= HOT_PICS {
+      if cur != self.hot_from {
+        self.hot_from = cur;
+        let _ = self.save();
+      }
+      return cur;
+    }
+    // Batch advance: walk backward from `before` keeping ~`hot_low` bytes & `HOT_PICS / 2` images.
+    let (mut keep_bytes, mut keep_pics) = (0usize, 0usize);
+    let mut target = before;
+    while target > cur {
+      let Some(m) = self.message(target - 1) else { break };
+      if target < before && (keep_bytes + m.size > hot_low || keep_pics + m.images.len() > HOT_PICS / 2) {
+        break;
+      }
+      keep_bytes += m.size;
+      keep_pics += m.images.len();
+      target -= 1;
+    }
+    // Snap slightly backward to a user/work turn boundary if it stays within 1.5x hot_low.
+    let snap_cap = hot_low + hot_low / 2;
+    let mut snapped = target;
+    let mut snap_bytes = keep_bytes;
+    while snapped > cur {
+      let Some(m) = self.message(snapped) else { break };
+      if matches!(m.kind, Kind::User | Kind::Work) {
+        break;
+      }
+      let Some(prev) = self.message(snapped - 1) else { break };
+      if snap_bytes + prev.size > snap_cap {
+        break;
+      }
+      snap_bytes += prev.size;
+      snapped -= 1;
+    }
+    if snapped > cur
+      && self
+        .message(snapped)
+        .is_some_and(|m| matches!(m.kind, Kind::User | Kind::Work))
+    {
+      target = snapped;
+    }
+    // Only advance over chat leaves already summarized so turns never block waiting.
+    let ready = self.first(0, Side::Chat);
+    let next = target.min(ready);
+    if next > cur {
+      cur = next;
+    }
+    if cur != self.hot_from {
+      self.hot_from = cur;
+      let _ = self.save();
+    }
+    cur
   }
 
   /// The pages [a, b) of a message as a model gets them: one text, their
@@ -659,11 +772,11 @@ impl Memory {
     if let Some(text) = self.nodes.get(&part.slot()) {
       return Some(text.clone());
     }
+    let cap = node_cap(part.l);
     let mut q = self.db.prepare_cached("select text from nodes where slot = ?").ok()?;
     q.query_row([part.slot()], |r| {
       let mut text: String = r.get(0)?;
-      // Older compactors could keep an overlong line after their last try.
-      text.truncate(cut(&text).len());
+      text.truncate(cut_at(&text, cap).len());
       Ok(text)
     })
     .optional()
@@ -698,6 +811,12 @@ impl Memory {
     }
   }
 
+  fn is_tool_leaf(&self, id: u64) -> bool {
+    self
+      .message(id)
+      .is_some_and(|m| m.kind == Kind::Tool && m.line.is_none())
+  }
+
   /// The message of the (k+1)th node not built of a side at level 0, else the count.
   pub fn first(&self, k: usize, side: Side) -> u64 {
     self.ready[side.idx()]
@@ -719,6 +838,34 @@ impl Memory {
       queue.insert(part.i);
     } else {
       queue.remove(&part.i);
+    }
+  }
+
+  /// Demand that `part` (and any unbuilt subtree under it) be built lazily.
+  pub fn demand(&mut self, part: Part) {
+    if self.built(part) {
+      return;
+    }
+    if let Some(text) = self.node(part) {
+      self.nodes.insert(part.slot(), text);
+      return;
+    }
+    let Some([a, b]) = part.halves() else {
+      self.ready(part, true);
+      return;
+    };
+    self.demanded.insert(part.slot());
+    self.demand(a);
+    self.demand(b);
+    if self.built(a) && self.built(b) {
+      self.ready(part, true);
+    }
+  }
+
+  /// Demand the tree's top roots (used by UI Overview and full-tree benchmarks).
+  pub fn demand_roots(&mut self) {
+    for part in roots(self.count) {
+      self.demand(part);
     }
   }
 
@@ -747,9 +894,8 @@ impl Memory {
 
   /// Of each side not held, the nodes ready up to its JOBS-th leaf not
   /// built, in the order the messages came (`ctx`; at a tie, a merge
-  /// first), while JOBS run: those whose source fits (built at once, by
-  /// the caller), and those that take a call (marked busy; the caller
-  /// starts them).
+  /// first), while JOBS run: those whose source fits (or deterministic tool
+  /// leaves) are built at once, and the rest take a call (marked busy).
   pub fn starts(&mut self) -> (Vec<Built>, Vec<Built>) {
     let (mut free, mut jobs) = (Vec::new(), Vec::new());
     for side in Side::ALL {
@@ -774,8 +920,10 @@ impl Memory {
         if self.busy.contains_key(&part.slot()) {
           continue;
         }
+        let cap = node_cap(part.l);
         match self.source(part) {
-          Some(text) if text.len() <= NODE => free.push((part, text)),
+          Some(text) if text.len() <= cap => free.push((part, text)),
+          Some(text) if part.l == 0 && self.is_tool_leaf(part.i) => free.push((part, compact_tool(&text))),
           Some(text) => {
             self.busy.insert(part.slot(), side);
             jobs.push((part, text));
@@ -787,69 +935,58 @@ impl Memory {
     (free, jobs)
   }
 
-  /// The nodes under `part` not built whose sources are: only nodes not
-  /// built and their halves are visited.
-  fn todo(&self, part: Part) -> Vec<Part> {
-    if self.built(part) {
-      return Vec::new();
-    }
-    match part.halves() {
-      None => vec![part],
-      Some(halves) => {
-        let here = halves.iter().all(|&h| self.built(h));
-        let mut out = if here { vec![part] } else { Vec::new() };
-        out.extend(halves.into_iter().flat_map(|h| self.todo(h)));
-        out
-      }
-    }
-  }
-
   /// How many nodes of a side build.
   pub fn running(&self, side: Side) -> usize {
     self.busy.values().filter(|&&s| s == side).count()
   }
 
-  /// Nodes built: logged in one write, kept.
+  /// Nodes built: logged in one write, kept. Upper merges are only queued
+  /// when explicitly demanded (by view pressure or Overview).
   pub fn store(&mut self, parts: &[(Part, String)]) -> Result<()> {
     let tx = self.db.transaction()?;
     {
       let mut q = tx.prepare_cached("insert or replace into nodes values (?, ?)")?;
       for (part, text) in parts {
-        q.execute(params![part.slot(), cut(text)])?;
+        let cap = node_cap(part.l);
+        q.execute(params![part.slot(), cut_at(text, cap)])?;
       }
     }
     tx.commit()?;
     for (part, text) in parts {
-      let text = cut(text);
+      let cap = node_cap(part.l);
+      let text = cut_at(text, cap);
       self.ready(*part, false);
+      self.demanded.remove(&part.slot());
       let old = self.nodes.insert(part.slot(), text.to_owned()).map_or(0, |s| s.len());
       self.sides.remove(&part.span().1);
-      if part.l == 0 {
-        for view in [&mut self.view, &mut self.seen] {
-          if part.i < view.end() && view.parts[view.cover(part.i)] == *part {
-            view.size = view.size + text.len() - old;
-          }
+      if part.span().1 < self.view.end() {
+        let k = self.view.cover(part.span().0);
+        if self.view.parts.get(k) == Some(part) {
+          self.view.size = self.view.size + text.len() - old;
         }
       }
     }
     for (part, _) in parts {
-      let sibling = Part::new(part.l, part.i ^ 1);
-      if self.built(sibling) && !self.built(part.up()) {
-        self.ready(part.up(), true);
+      let up = part.up();
+      if self.demanded.contains(&up.slot()) && !self.built(up) {
+        let sibling = Part::new(part.l, part.i ^ 1);
+        if self.built(sibling) {
+          self.ready(up, true);
+        }
       }
     }
     self.made.extend(parts.iter().map(|(p, _)| *p));
     Ok(())
   }
 
-  /// Node (l,i)'s task, but its input.
+  /// Node (l,i)'s task, before its `<input>`.
   pub fn task(part: Part) -> String {
     let (a, z) = part.span();
     if part.l == 0 {
       return leaf_task(a);
     }
     let n = part.n() / 2;
-    merge_task(&format!("{a}+{n}"), &format!("{}+{n}", a + n), a, z)
+    merge_task(part.l, &format!("{a}+{n}"), &format!("{}+{n}", a + n), a, z)
   }
 
   // Agents
@@ -949,6 +1086,18 @@ impl Memory {
 
 // Helpers
 // =======
+
+/// Deterministic $0 summary for long `Kind::Tool` invocations: keeps the tool
+/// name and compact argument preview within `NODE` bytes.
+fn compact_tool(source: &str) -> String {
+  let one = flat(source);
+  if one.len() <= NODE {
+    return one;
+  }
+  let suffix = format!(" … [{} B]", source.len());
+  let head = cut_at(&one, NODE.saturating_sub(suffix.len()));
+  format!("{head}{suffix}")
+}
 
 /// An agent's log, read within `most` bytes: past them, its oldest
 /// entries over NODE bytes are cut to their first NODE (unfold shows them
@@ -1093,27 +1242,29 @@ pub fn flat(text: &str) -> String {
   out
 }
 
-/// A text's first NODE bytes, whole characters.
-pub fn cut(text: &str) -> &str {
-  &text[..text.floor_char_boundary(NODE)]
+/// A text's first `cap` bytes, whole characters.
+pub fn cut_at(text: &str, cap: usize) -> &str {
+  &text[..text.floor_char_boundary(cap)]
 }
 
-/// What a line written for NODE bytes comes out under them at: NODE less
-/// what a model miscounts.
-pub(crate) const AIM: usize = NODE * 7 / 8;
+/// A text's first NODE bytes, whole characters.
+pub fn cut(text: &str) -> &str {
+  cut_at(text, NODE)
+}
 
-/// What a line over NODE bytes is answered, and the bytes it asks for
-/// now: of the `asked` it was written for, fewer by as much as it ran
-/// over (a model told its line's size alone cut too little, try after
-/// try), by half at most (one far over, held to its measure, cut more
-/// than it had to).
-pub fn over(line: &str, asked: usize) -> (String, usize) {
-  let most = (asked * AIM / line.len()).max(asked / 2);
+/// What a line over `node_cap(level)` bytes is answered, and the bytes it
+/// asks for now. Scales down proportionally (with a 50% safety floor) and
+/// does not echo back the verbose attempt verbatim so the model rewrites
+/// cleanly under cap while keeping every topic from both halves.
+pub fn over(line: &str, asked: usize, level: u32) -> (String, usize) {
+  let cap = node_cap(level);
+  let aim = node_aim(level);
+  let most = (asked * aim / line.len()).max(cap / 2).min(aim);
+  let words = most / 8;
+  let trim = line.len().saturating_sub(most);
   let said = format!(
-    "Too long: your last line for this <input> was {} bytes, and the limit is\ntighter than it reads to you. Write the whole line again within {most} bytes,\nthe length of this ruler, cutting the least valuable items:\n{}\nYour last line, up to where it passes this ruler:\n{}| ← LIMIT",
-    line.len(),
-    "-".repeat(most),
-    &line[..line.floor_char_boundary(most)]
+    "Too long: your previous line was {len} bytes (hard limit {cap} bytes). Rewrite from <input> in ~{words} words (strictly under {most} bytes, ~{trim} bytes shorter). Strip ALL backstory, reasons, and filler; write terse `topic: exact values` items covering EVERY topic from BOTH halves equally.",
+    len = line.len(),
   );
   (said, most)
 }
@@ -1124,56 +1275,74 @@ pub fn line(part: Part, text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-  use super::{Memory, Msg, Part, Work};
+  use super::{Memory, Msg, NODE, Part, node_aim, node_cap};
   use crate::Kind;
 
   #[test]
-  fn compaction_tasks_leave_room_for_miscounting() {
-    for task in [Memory::task(Part::leaf(3)), Memory::task(Part::new(1, 0))] {
-      assert!(task.contains(&format!("{} bytes", super::AIM)));
-      let ruler = task.lines().find(|line| line.starts_with('-')).unwrap();
-      assert_eq!(ruler, "-".repeat(super::AIM));
-      assert!(ruler.len() < super::NODE);
+  fn node_caps_scale_with_level_and_leave_room_for_miscounting() {
+    assert_eq!(node_cap(0), 512);
+    assert_eq!(node_cap(1), 640);
+    assert_eq!(node_cap(4), 1024);
+    assert_eq!(node_cap(8), 1536);
+    assert_eq!(node_cap(12), 1536);
+    for l in 0..=8 {
+      let task = Memory::task(Part::new(l, 0));
+      assert!(task.contains(&format!("{} bytes", node_aim(l))), "{l}: {task}");
+      assert!(node_aim(l) < node_cap(l));
     }
   }
 
   #[test]
-  fn work_reads_as_saved_before() {
-    let read = |json: &str| serde_json::from_str::<Work>(json).unwrap();
-    let typed = Work {
-      turn: true,
-      agents: vec!["Ann".into()],
-    };
-    assert_eq!(read(&serde_json::to_string(&typed).unwrap()), typed);
-    assert_eq!(read(r#"["your turn", "Ann"]"#), typed);
-    assert_eq!(read(r#"["Acorn's turn", "Ann"]"#), typed);
-    assert!(!read(r#"["Ann"]"#).turn);
-    assert_eq!(read("[]"), Work::default());
-  }
-
-  /// A line too long is asked for fewer bytes by as much as it ran over,
-  /// by half at most, each try from the last.
-  #[test]
   fn a_line_too_long_is_asked_for_less() {
-    let (said, most) = super::over(&"é".repeat(320), 512);
-    assert_eq!(most, 358, "640 written for 512: 448 * 512 / 640");
-    assert!(said.contains("was 640 bytes") && said.contains("within 358 bytes"));
-    assert!(said.contains(&format!("\n{}\n", "-".repeat(358))), "its ruler");
-    assert!(
-      said.ends_with(&format!("\n{}| ← LIMIT", "é".repeat(179))),
-      "cut at a character"
-    );
-    assert_eq!(
-      super::over(&"x".repeat(520), most).1,
-      308,
-      "over still: 448 * 358 / 520"
-    );
-    assert_eq!(super::over(&"x".repeat(2000), 512).1, 256, "far over: half");
+    let (said, most) = super::over(&"é".repeat(320), 512, 0);
+    assert_eq!(most, 307, "640 written for 512: 384 * 512 / 640");
+    assert!(said.contains("640 bytes") && said.contains("under 307 bytes"));
+    assert_eq!(super::over(&"x".repeat(520), most, 0).1, 256, "floor at half cap");
+    assert_eq!(super::over(&"x".repeat(2000), 512, 0).1, 256, "far over: half cap");
   }
 
-  /// An agent's log reads whole while it fits; past that its oldest long
-  /// entries are cut, but its first two, by half the bound at a time, so
-  /// what was read stays as it was till the next half.
+  #[test]
+  fn tool_leaves_compact_deterministically_without_llm_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mem = Memory::load(dir.path()).unwrap();
+    let big_tool = format!("luau {{\"code\":\"{}\"}}", "x".repeat(2000));
+    mem.push(vec![Msg::new(Kind::Tool, big_tool)]).unwrap();
+    let (free, jobs) = mem.starts();
+    assert!(jobs.is_empty(), "tool leaves must not dispatch LLM jobs");
+    assert_eq!(free.len(), 1);
+    assert!(free[0].1.len() <= NODE);
+    assert!(free[0].1.starts_with("tool: luau"));
+  }
+
+  #[test]
+  fn hot_from_uses_hysteresis_and_never_advances_past_unbuilt_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mem = Memory::load(dir.path()).unwrap();
+    mem.view.high = 16_000; // hot_high = 4000, hot_low = 2000
+    for k in 0..5 {
+      mem
+        .push(vec![Msg::new(Kind::User, format!("msg {k}: {}", "a".repeat(700)))])
+        .unwrap();
+    }
+    // Under hot_high (5 * ~715 = 3575 <= 4000): hot_from stays 0.
+    assert_eq!(mem.advance_hot(5), 0);
+    // Push two more -> exceeds hot_high (5005 > 4000), but leaves aren't built yet -> stays 0!
+    for k in 5..7 {
+      mem
+        .push(vec![Msg::new(Kind::User, format!("msg {k}: {}", "a".repeat(700)))])
+        .unwrap();
+    }
+    assert_eq!(mem.advance_hot(7), 0, "does not advance past unbuilt leaves");
+    // Build leaves 0..7 -> now advances down to ~hot_low, keeping recent messages verbatim.
+    let built: Vec<_> = (0..7).map(|i| (Part::leaf(i), format!("summary {i}"))).collect();
+    mem.store(&built).unwrap();
+    let hot = mem.advance_hot(7);
+    assert!(hot > 0 && hot < 7, "hot={hot} should keep recent tail verbatim");
+    // Subsequent small turn keeps hot_from pinned (no cache bust!).
+    mem.push(vec![Msg::new(Kind::User, "short follow-up")]).unwrap();
+    assert_eq!(mem.advance_hot(8), hot);
+  }
+
   #[test]
   fn an_agents_log_is_read_within_bounds() {
     let dir = tempfile::tempdir().unwrap();
@@ -1190,7 +1359,6 @@ mod tests {
     let marks = |read: &str| -> Vec<bool> { read.split("\n\n").map(|e| e.contains("[cut to fit:")).collect() };
     let whole = mem.agent_show(&name);
     assert_eq!(read(&mem, 80_000), whole, "63700 bytes fit");
-    // 23700 over 40000: two halves (40000) to cut, so the five oldest results
     let cut = read(&mem, 40_000);
     assert!(cut.len() <= 40_000, "{}", cut.len());
     let (t, f) = (true, false);
@@ -1198,12 +1366,10 @@ mod tests {
     let entries: Vec<&str> = cut.split("\n\n").collect();
     assert!(entries[2].ends_with("[cut to fit: the first 512 of its 10000 bytes]"));
     assert!(entries[0].len() > 3000, "its task is whole");
-    // more logged, what was read stays the same (a call's cache holds)
     push(&mut mem, Kind::Tool, 1000);
     push(&mut mem, Kind::Tool, 10_000);
     let more = read(&mem, 40_000);
     assert!(more.len() <= 40_000 && more.starts_with(&cut), "the log only grew");
-    // till the next half is passed: the newest result still whole
     push(&mut mem, Kind::Tool, 10_000);
     let next = read(&mem, 40_000);
     assert!(next.len() <= 40_000, "{}", next.len());
@@ -1223,10 +1389,7 @@ mod tests {
     mem.fit(false);
     let exact = |mem: &Memory, parts: &[Part]| parts.iter().map(|&p| mem.size(p)).sum::<usize>();
     assert_eq!(mem.view.size, exact(&mem, &mem.view.parts));
-    assert_eq!(mem.seen.size, exact(&mem, &mem.seen.parts));
-    // Overwriting an existing leaf updates view.size by the delta, not by adding again.
     mem.store(&[(Part::new(0, 0), "longer-alpha".into())]).unwrap();
     assert_eq!(mem.view.size, exact(&mem, &mem.view.parts));
-    assert_eq!(mem.seen.size, exact(&mem, &mem.seen.parts));
   }
 }

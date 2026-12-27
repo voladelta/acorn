@@ -27,22 +27,17 @@ fn deepseek_peak(at: DateTime<Utc>) -> bool {
 /// Rate in milli-USD per million tokens: new input, cached input, output.
 fn rate(model: &Model, at: DateTime<Utc>) -> (u64, u64, u64) {
   let peak = deepseek_peak(at);
-  match model.name() {
-    "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-flash-vision-exp" => {
-      if peak {
-        (300, 6, 1_200)
-      } else {
-        (150, 3, 600)
-      }
-    }
-    "deepseek-v4-pro" => {
-      if peak {
-        (1_320, 44, 3_960)
-      } else {
-        (660, 22, 1_980)
-      }
-    }
-    _ => (0, 0, 0),
+  let name = model.name().rsplit('/').next().unwrap_or(model.name());
+  if matches!(name, "deepseek-flash" | "deepseek-v4-flash-vision-exp")
+    || name.starts_with("deepseek-v4-flash")
+    || name.starts_with("deepseek-v4.1-flash")
+    || name.starts_with("deepseek-v4p1-flash")
+  {
+    if peak { (300, 6, 1_200) } else { (150, 3, 600) }
+  } else if name.starts_with("deepseek-v4-pro") {
+    if peak { (1_320, 44, 3_960) } else { (660, 22, 1_980) }
+  } else {
+    (0, 0, 0)
   }
 }
 

@@ -86,10 +86,7 @@ fn default_filename(path: &Path, mime: &str) -> String {
     "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
     _ => "bin",
   };
-  let name = path
-    .file_name()
-    .and_then(|s| s.to_str())
-    .unwrap_or("document");
+  let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("document");
   if name.ends_with(&format!(".{ext}")) {
     name.to_string()
   } else {
@@ -159,13 +156,11 @@ fn multipart_ocr(filename: &str, mime: &str, bytes: &[u8]) -> (String, Vec<u8>) 
 }
 
 fn ocr_pages(reply: &Value) -> Result<String, String> {
-  let pages = reply["pages"]
-    .as_array()
-    .ok_or_else(|| {
-      reply["error"]["message"]
-        .as_str()
-        .map_or_else(|| "OCR returned no pages".into(), str::to_string)
-    })?;
+  let pages = reply["pages"].as_array().ok_or_else(|| {
+    reply["error"]["message"]
+      .as_str()
+      .map_or_else(|| "OCR returned no pages".into(), str::to_string)
+  })?;
   let mut sorted: Vec<(u64, &str, bool)> = pages
     .iter()
     .enumerate()
@@ -218,7 +213,17 @@ async fn transcribe(path: &Path, meter: Option<&Meter>, cancel: &CancellationTok
     && let Some(ocr_url) = cfg.ocr_url()
   {
     let (content_type, body) = multipart_ocr(filename, mime, bytes);
-    let reply = web::post_body(&ocr_url, "authorization", &auth, key, &content_type, body, TIMEOUT, cancel).await?;
+    let reply = web::post_body(
+      &ocr_url,
+      "authorization",
+      &auth,
+      key,
+      &content_type,
+      body,
+      TIMEOUT,
+      cancel,
+    )
+    .await?;
     if let Some(meter) = meter {
       let pages = reply["page_count"]
         .as_u64()

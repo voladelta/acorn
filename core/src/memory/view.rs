@@ -1,13 +1,14 @@
 //! Views
 //! =====
-//! The chat's view and the compactions', fit to their bytes by merging
-//! the most due pairs, and what calls and unfolds read of them.
+//! The chat's view fit lazily to its bytes by demanding and merging the most
+//! due pairs only when approaching `high`, block-aligned compactor context,
+//! and multi-level/windowed `unfold`.
 
 use super::*;
 use std::collections::BinaryHeap;
 
 impl Memory {
-  /// A node of the views or above them: its text, or WAIT if not built.
+  /// A node of the view or above it: its text, or WAIT if not built.
   pub fn text(&self, part: Part) -> &str {
     self.nodes.get(&part.slot()).map_or(WAIT, String::as_str)
   }
@@ -17,34 +18,47 @@ impl Memory {
     if self.built(part) { self.text(part).len() } else { 0 }
   }
 
-  /// Each view to its end; a batch starts as a view passes `high`, or goes
-  /// on at a message (`next`) if a missing parent stopped it; between
-  /// messages, only a whole batch, to half or, as parents not built keep
-  /// it over (an import's lag JOBS calls a level), by `high`: each change
-  /// makes every call after write the view anew. A node merged away no
-  /// view holds, nor one under it, is let go.
+  /// Grow the view to `count`, lazily demand merges when `view.size` nears
+  /// `high`, and commit a batch merge once `view.size` crosses `high`.
   pub fn fit(&mut self, next: bool) {
     let mut gone = Vec::new();
-    let mut changed = false;
     let count = self.count;
-    let seen_end = self.seen_end();
-    let mut views = [std::mem::take(&mut self.view), std::mem::take(&mut self.seen)];
-    self.reach(&mut views[0], count);
-    self.reach(&mut views[1], seen_end);
-    for view in &mut views {
-      let (parts, batch) = (view.parts.len(), view.batch);
-      if view.size > view.high || (next && view.batch) {
-        let merged = self.merge(view);
-        if next || merged.size <= (view.high / 2).max(view.size.saturating_sub(view.high)) {
-          view.parts = merged.parts;
-          view.size = merged.size;
-          gone.extend(merged.gone);
-        }
-        view.batch = view.size > view.high / 2;
+    let mut view = std::mem::take(&mut self.view);
+    let (parts_before, batch_before) = (view.parts.len(), view.batch);
+    self.reach(&mut view, count);
+
+    // Lazily demand only the parent merges needed when approaching `high`
+    // (prefetch at 75% so parents are warm before `high` is hit).
+    let prefetch = view.high * 3 / 4;
+    if view.size > prefetch || view.batch {
+      let needed = self.plan_needed_parents(&view);
+      for parent in needed {
+        self.demand(parent);
       }
-      changed |= view.parts.len() != parts || view.batch != batch;
     }
-    [self.view, self.seen] = views;
+
+    if view.size > view.high || (next && view.batch) {
+      let merged = self.merge(&view);
+      let ready_to_commit = next
+        || merged.size <= (view.high / 2).max(view.size.saturating_sub(view.high))
+        || (merged.parts.len() < view.parts.len()
+          && merged.size <= view.high
+          && self.plan_needed_parents(&view).is_empty());
+      if ready_to_commit {
+        view.parts = merged.parts;
+        view.size = merged.size;
+        gone.extend(merged.gone);
+        if view.size > prefetch {
+          for parent in self.plan_needed_parents(&view) {
+            self.demand(parent);
+          }
+        }
+      }
+      view.batch = view.size > view.high / 2 && !self.plan_needed_parents(&view).is_empty();
+    }
+
+    let changed = view.parts.len() != parts_before || view.batch != batch_before;
+    self.view = view;
     for part in gone {
       if !self.held(part) {
         self.nodes.remove(&part.slot());
@@ -56,8 +70,6 @@ impl Memory {
     self.fitted = true;
   }
 
-  /// Keep the partition already built when a purge or resumed import
-  /// moves the readable frontier back. Its children may be evicted.
   fn reach(&self, view: &mut View, end: u64) {
     for i in view.end()..end {
       view.parts.push(Part::leaf(i));
@@ -65,33 +77,78 @@ impl Memory {
     }
   }
 
-  /// The first missing leaf among the sides whose summaries are running.
-  fn seen_end(&self) -> u64 {
-    let chat = self.first(0, super::Side::Chat);
-    if self.paused {
-      chat
-    } else {
-      chat.min(self.first(0, super::Side::Import))
+  /// Compact recent tail of the view before `part.ctx()` for L0 leaf
+  /// pronoun/reference resolution (capped at `SEEN` bytes). L1+ merges operate
+  /// on two already-contextualized summary lines and need no `<chat>` prefix.
+  pub fn compaction_blocks(&self, part: Part) -> Vec<crate::Block> {
+    if part.l > 0 {
+      return Vec::new();
     }
+    let end = part.ctx().min(self.count);
+    let (whole_parts, boundary) = prefix(&self.view.parts, end);
+    let all: Vec<String> = whole_parts
+      .iter()
+      .filter(|p| self.built(**p))
+      .map(|&p| format!("{}\n", line(p, self.text(p))))
+      .chain(boundary.filter_map(|p| self.node(p).map(|text| format!("{}\n", line(p, &text)))))
+      .collect();
+    if all.is_empty() {
+      return Vec::new();
+    }
+    let mut bytes = 0usize;
+    let mut start = all.len();
+    for k in (0..all.len()).rev() {
+      if bytes + all[k].len() > SEEN && start < all.len() {
+        break;
+      }
+      bytes += all[k].len();
+      start = k;
+    }
+    if start > 0 {
+      let aligned = start.div_ceil(COMPACT_ALIGN) * COMPACT_ALIGN;
+      if aligned < all.len() {
+        start = aligned;
+      }
+    }
+    let slice = &all[start..];
+    vec![crate::Block::new(format!("<chat>\n{}</chat>\n", slice.concat()), false)]
   }
 
-  pub(crate) fn compaction_blocks(&self, part: Part) -> Vec<crate::Block> {
-    self.blocks(part.ctx().min(self.seen_end()), &self.seen.parts)
-  }
-
-  /// Whether a view holds `part` or a node under it, or will (not there).
+  /// Whether the view holds `part` or a node under it, or will.
   fn held(&self, part: Part) -> bool {
-    [&self.view, &self.seen].into_iter().any(|view| {
-      let k = view.cover(part.span().0);
-      k == view.parts.len() || view.parts[k].l <= part.l
-    })
+    let k = self.view.cover(part.span().0);
+    k == self.view.parts.len() || self.view.parts[k].l <= part.l
   }
 
-  /// A view's most due pairs merged down to half, as their parents allow:
-  /// a pair whose parent is built, most due first ((T + 1) / 2^l - i, T the
-  /// view's end: its age from its last message, in halves), the oldest of
-  /// equals; a heap of pairs over the view as a linked list, so a view of
-  /// thousands merges in milliseconds.
+  /// Identify the unbuilt parent merges needed to reduce `from` down to
+  /// `from.high / 2`, considering aligned pairs whose children are both built.
+  fn plan_needed_parents(&self, from: &View) -> Vec<Part> {
+    let t = from.end() as f64;
+    let low = from.high / 2;
+    let mut heap = BinaryHeap::new();
+    let len = from.parts.len();
+    for k in 0..len.saturating_sub(1) {
+      let a = from.parts[k];
+      let b = from.parts[k + 1];
+      if a.i.is_multiple_of(2) && b.l == a.l && b.i == a.i + 1 && self.built(a) && self.built(b) && !self.built(a.up())
+      {
+        let d = (t + 1.0) / a.n() as f64 - a.i as f64;
+        heap.push(Due { d, k, a, b });
+      }
+    }
+    let mut est_size = from.size;
+    let mut needed = Vec::new();
+    while est_size > low {
+      let Some(Due { a, b, .. }) = heap.pop() else { break };
+      let up = a.up();
+      let est_up = node_aim(up.l).min(self.size(a) + self.size(b));
+      est_size = est_size + est_up - self.size(a) - self.size(b);
+      needed.push(up);
+    }
+    needed
+  }
+
+  /// A view's most due pairs merged down to half, as their built parents allow.
   fn merge(&self, from: &View) -> Merged {
     let t = from.end() as f64;
     let low = from.high / 2;
@@ -144,10 +201,8 @@ impl Memory {
     }
   }
 
-  /// The views' lines built before message `end`, in blocks (the last cut
-  /// short), one marked: the last whole one, else the opening one. The
-  /// mark ends the prefix single flight keys (`ai::cache`); the provider
-  /// can cache eligible prefixes.
+  /// The view's lines built before message `end`, in blocks (the last cut
+  /// short), one marked: the last whole one, else the opening one.
   pub fn blocks(&self, end: u64, parts: &[Part]) -> Vec<crate::Block> {
     let (whole_parts, boundary) = prefix(parts, end);
     let lines: Vec<String> = whole_parts
@@ -170,7 +225,7 @@ impl Memory {
 
   /// The view's last `n` lines, oldest first; a message not summarized
   /// yet as its kind and its text's first NODE bytes, so the latest show
-  /// at once. Only those lines are read.
+  /// at once.
   pub fn view_lines(&self, n: usize) -> Vec<String> {
     let shown = |p: Part| {
       if self.built(p) {
@@ -200,9 +255,18 @@ impl Memory {
     Part::of(id, n).filter(|_| id.checked_add(n).is_some_and(|end| end <= self.count))
   }
 
-  /// A message (n = 1) whole, a long one a page from `at`, its images on
-  /// the first; else the two lines under id+n.
+  /// Simple unfold (depth = 1, around = 0).
   pub fn unfold(&mut self, id: u64, n: u64, at: usize) -> String {
+    self.unfold_with(id, n, at, 1, 0)
+  }
+
+  /// Open a line `id+n`:
+  /// - When `n == 1` and `around > 0`, returns messages `[id-around..=id+around]`
+  ///   with timestamps (up to `clip::CAP` chars) so one call reads a full exchange.
+  /// - When `n == 1` and `around == 0`, returns message `id` whole (paged from `at`).
+  /// - When `n > 1`, expands `depth` levels down (clamped `1..=4`, at most 16 lines)
+  ///   so drilling down a deep block takes 1-2 tool calls instead of O(log N).
+  pub fn unfold_with(&mut self, id: u64, n: u64, at: usize, depth: u32, around: u64) -> String {
     let Some(part) = self.part(id, n) else {
       self.look("unfold", 0);
       let roots: Vec<String> = roots(self.count).into_iter().map(Part::name).collect();
@@ -213,6 +277,28 @@ impl Memory {
     };
     self.look("unfold", 1);
     match part.halves() {
+      None if around > 0 => {
+        let radius = around.min(10);
+        let lo = id.saturating_sub(radius);
+        let hi = (id + radius).min(self.count.saturating_sub(1));
+        let mut out = String::new();
+        for i in lo..=hi {
+          let Some(m) = self.message(i) else { continue };
+          let when = m.when();
+          let stamp = when.get(..16).unwrap_or(&when);
+          let head = if stamp.is_empty() {
+            format!("{i}+0|")
+          } else {
+            format!("{i}+0|{stamp}|")
+          };
+          if !out.is_empty() {
+            out.push('\n');
+          }
+          out.push_str(&head);
+          out.push_str(&m.show());
+        }
+        clip::page(&out, at)
+      }
       None => {
         let mut root = self.message(id).expect("a message of the chat");
         root.text = clip::page(&root.text, at);
@@ -221,46 +307,28 @@ impl Memory {
         }
         format!("{id}+0|{}", root.show())
       }
-      Some(halves) => halves
-        .into_iter()
-        .map(|h| {
-          let text = self.node(h).unwrap_or_else(|| WAIT.into());
-          line(h, &text)
-        })
-        .collect::<Vec<_>>()
-        .join("\n"),
-    }
-  }
-
-  /// Up to n messages of a log (CHAT, or an agent's) whose text matches
-  /// an FTS5 query, newest first, each "id|kind: snippet" around its hit;
-  /// a query FTS5 can't read, why. Logged with its hits (`look`).
-  pub fn search(&self, log: &str, query: &str, n: usize) -> String {
-    if query.trim().is_empty() {
-      return "Give a query: a word or name the message holds.".into();
-    }
-    let end = if log == CHAT { self.count } else { u64::MAX >> 1 };
-    let sql =
-      "select s.i, m.kind, snippet(search, 2, '', '', '…', 24) from search s join msgs m on m.log = s.log and m.i = s.i
-        where search match ?1 and s.log = ?2 and s.i < ?3 order by s.i desc limit ?4";
-    let hits = self.db.prepare_cached(sql).and_then(|mut q| {
-      q.query_map(params![query, log, end, n.clamp(1, HITS)], |r| {
-        Ok(format!(
-          "{}|{}: {}",
-          r.get::<_, u64>(0)?,
-          r.get::<_, String>(1)?,
-          flat(&r.get::<_, String>(2)?)
-        ))
-      })?
-      .collect::<rusqlite::Result<Vec<String>>>()
-    });
-    self.look("search", hits.as_ref().map_or(0, Vec::len));
-    match hits {
-      Ok(hits) if hits.is_empty() => format!("No message matches {query}."),
-      Ok(hits) => hits.join("\n"),
-      Err(err) => format!(
-        "Can't read the query {query}: {err}. Give words (all must match), \"an exact phrase\", word* for a prefix, OR between alternatives."
-      ),
+      Some(_) => {
+        let steps = depth.clamp(1, 4).min(part.l);
+        let mut frontier = vec![part];
+        for _ in 0..steps {
+          let mut next = Vec::with_capacity(frontier.len() * 2);
+          for p in frontier {
+            match p.halves() {
+              Some([a, b]) => next.extend([a, b]),
+              None => next.push(p),
+            }
+          }
+          frontier = next;
+        }
+        frontier
+          .into_iter()
+          .map(|h| {
+            let text = self.node(h).unwrap_or_else(|| WAIT.into());
+            line(h, &text)
+          })
+          .collect::<Vec<_>>()
+          .join("\n")
+      }
     }
   }
 
@@ -270,10 +338,12 @@ impl Memory {
       .map_or_else(|| format!("No message {id}."), |root| root.when())
   }
 
-  /// Where a page of the chat starts: the last message starting a turn
-  /// (the user's or a report) the view holds whole; none: the first, or
-  /// the end.
+  /// Where a page of the chat starts on initial attach: the sticky hot tail
+  /// cursor if initialized, else the last turn the view holds whole.
   pub fn turn(&self) -> u64 {
+    if self.hot_from < self.count {
+      return self.hot_from;
+    }
     let from = self.view.parts.iter().rposition(|p| p.l > 0).map_or(0, |k| k + 1);
     let whole = &self.view.parts[from..];
     let user = whole.iter().rev().find(|p| {

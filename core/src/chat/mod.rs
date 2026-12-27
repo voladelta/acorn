@@ -268,8 +268,9 @@ impl Engine {
         };
         chat.mem.push(vec![hello])?;
       }
-      let turn = chat.mem.turn();
-      chat.eye = chat.eye_from(turn);
+      let count = chat.mem.count;
+      let from = chat.mem.advance_hot(count);
+      chat.eye = chat.eye_from(from);
       chat.batch = chat.resumed()?;
       chat.pump();
       chat.progress();
@@ -404,15 +405,13 @@ impl Chat {
     self.this.upgrade().expect("the engine outlives its chat")
   }
 
-  /// What every call of the chat starts with, a summary's too: its
-  /// system prompt (its assistant's personality after Acorn's, a
-  /// thread's asker, then the facts it sees), its assistant's effort.
+  /// What every call of the chat starts with: its 100% static system prompt
+  /// (Acorn's prompt + assistant personality + thread asker + user rules) and
+  /// assistant model/effort. Facts, Memory Notebook, and pins are injected
+  /// after `<chat>` so editing them never busts the static prefix cache.
   pub fn share(&self) -> ai::Ask {
     let asks = self.with.as_ref().map_or_default(super::assistant::Assistant::asking);
-    let head = crate::tools::master(&self.me.work(), self.with.is_some())
-      + &self.me.personality()
-      + &asks
-      + &crate::facts::prompt(&self.me.id);
+    let head = crate::tools::master(&self.me.work(), self.with.is_some()) + &self.me.personality() + &asks;
     ai::Ask {
       model: self.me.model.clone(),
       effort: self.me.effort,
@@ -505,8 +504,12 @@ impl Chat {
     if let Err(err) = self.mem.kept_from(text) {
       return format!("The purge failed: {err}");
     }
-    // a summary may have copied it from its context; a fact may keep it
+    // a summary or memory note may have copied it from its context; a fact may keep it
     let lines = match self.mem.sweep(text) {
+      Ok(n) => n,
+      Err(err) => return format!("The purge failed: {err}"),
+    };
+    let notes = match self.mem.sweep_notes(text) {
       Ok(n) => n,
       Err(err) => return format!("The purge failed: {err}"),
     };
@@ -538,6 +541,9 @@ impl Chat {
     };
     if lines > 0 {
       what += &format!("; {lines} summaries that held it or were made from one are being written anew");
+    }
+    if notes > 0 {
+      what += &format!("; erased {notes} memory notes holding it");
     }
     if facts > 0 {
       what += &format!("; forgot the {facts} facts holding it");
@@ -600,6 +606,7 @@ impl Chat {
       || mem.wiped == mem.purged
       || self.busy()
       || !mem.busy.is_empty()
+      || !matches!(mem.distill, memory::Distill::Idle)
       || !self.working().is_empty()
     {
       return;

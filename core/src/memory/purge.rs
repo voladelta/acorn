@@ -26,10 +26,8 @@ impl Memory {
   /// Purges a message: the chat's message id (each of its pages), or
   /// message id of an agent's log (`agent`). Its text becomes PURGED, its
   /// line and images go (held GRACE in `held`, for `unpurge`), and, in
-  /// the chat, its pin and every node built from it: those in a view open into their
-  /// halves, and it and those above build anew (a call building any node
-  /// now is not stored: the caller stops them). A wipe of chat.db is then
-  /// owed. Answers what it erased.
+  /// the chat, its pin, overlapping distilled notes, and every node built
+  /// from it. A wipe of chat.db is then owed. Answers what it erased.
   pub fn purge(&mut self, agent: Option<&str>, id: u64) -> Result<String> {
     let log = agent.unwrap_or(CHAT);
     let Some((a, b)) = self.pages_of(agent, id) else {
@@ -76,9 +74,8 @@ impl Memory {
     let mut said = match agent {
       Some(name) => format!("Purged message {id} of {name}'s chat."),
       None => {
+        let _ = self.purge_notes_span(a, b);
         self.unbuild((a..=b).map(Part::leaf), &gone);
-        // unpinned for good: taken back, it would not count in what the
-        // pins since were let hold (`pins::PINS`)
         if let Ok(at) = self.pins.binary_search(&a) {
           self.pins.remove(at);
           self.save()?;
@@ -100,11 +97,7 @@ impl Memory {
     Ok(said)
   }
 
-  /// A purge taken back, while its message is held (`purge`): its text,
-  /// images and line back, and, in the chat, the nodes built without it
-  /// let go, so it and those above build anew with it. Answers what it
-  /// did. A message holding a secret purged as text (`kept_from`) is not
-  /// taken back.
+  /// A purge taken back, while its message is held (`purge`).
   pub fn unpurge(&mut self, agent: Option<&str>, id: u64) -> Result<String> {
     let log = agent.unwrap_or(CHAT);
     let Some((a, b)) = self.pages_of(agent, id) else {
@@ -167,6 +160,9 @@ impl Memory {
     Ok(match agent {
       Some(name) => format!("Unpurged message {id} of {name}'s chat: it is back as it was."),
       None => {
+        if self.notes_cursor > a {
+          self.notes_cursor = a;
+        }
         self.unbuild((a..=b).map(Part::leaf), &gone);
         format!(
           "Unpurged message {id}{}: it is back as it was, and the {} summaries over it are being written anew with it.",
@@ -177,10 +173,7 @@ impl Memory {
     })
   }
 
-  /// Every message held (`purge`) holding `text`, in a page's text or
-  /// line or across a page's end, never to be taken back: each of its
-  /// pages past its GRACE at once, so the next wipe erases them, and a
-  /// wipe owed. Answers how many messages.
+  /// Every message held (`purge`) holding `text` marked past GRACE at once.
   pub fn kept_from(&mut self, text: &str) -> Result<usize> {
     let held: Vec<(String, u64)> = {
       let mut q = self.db.prepare(
@@ -214,10 +207,7 @@ impl Memory {
     Ok(messages.len())
   }
 
-  /// Every summary holding `text` let go, and those built from one: a
-  /// compaction may have copied it from its context, off a message purged
-  /// since. They build anew, as after a purge (not held: nothing to take
-  /// back), and a wipe of chat.db is owed. Answers how many went.
+  /// Every summary holding `text` let go, and those built from one.
   pub fn sweep(&mut self, text: &str) -> Result<usize> {
     let held: Vec<Part> = {
       let mut q = self.db.prepare("select slot from nodes where instr(text, ?) > 0")?;
@@ -242,9 +232,8 @@ impl Memory {
     Ok(gone.len())
   }
 
-  /// A wipe of chat.db owed: its marker written first, so that a wipe
-  /// cut short by a quit is done at the next launch.
-  fn owe_wipe(&self) -> Result<()> {
+  /// A wipe of chat.db owed: its marker written first.
+  pub(super) fn owe_wipe(&self) -> Result<()> {
     let wipe = self.dir.join(WIPE);
     fs::write(&wipe, "")?;
     disk::wrote(&wipe);
@@ -263,8 +252,7 @@ impl Memory {
     at.map(|at| at + GRACE)
   }
 
-  /// A wipe done of the purges up to `upto`; none owed after, its marker
-  /// goes.
+  /// A wipe done of the purges up to `upto`; none owed after, its marker goes.
   pub fn wiped(&mut self, upto: u64) {
     self.wiped = upto;
     if self.wiped == self.purged {
@@ -272,11 +260,7 @@ impl Memory {
     }
   }
 
-  /// The pages [a, b] of message id: the chat's (all of its), or an
-  /// agent's (one); None: no such message.
-  /// The first page holding `text` (or its line), or its start (the rest
-  /// on the page after, of the same message): the chat's (None), else an
-  /// agent's log's, by name; and its index.
+  /// The first page holding `text` (or its line), or its start across a page cut.
   pub fn holding(&self, text: &str) -> Option<(Option<String>, u64)> {
     self
       .db
@@ -313,8 +297,7 @@ impl Memory {
     Some((a, b))
   }
 
-  /// The nodes built from the chat's leaves a..=b, by slot (an agent's
-  /// log has none).
+  /// The nodes built from the chat's leaves a..=b, by slot.
   fn built_from(&self, agent: Option<&str>, a: u64, b: u64) -> HashSet<u64> {
     let mut gone = HashSet::new();
     if agent.is_some() {
@@ -336,9 +319,8 @@ impl Memory {
     }
   }
 
-  /// The nodes `gone` (by slot) let go, the views' open into the halves
-  /// left, `parts` and those above them to build anew: each of `parts`
-  /// ready, but one above another, which waits on it as those above do.
+  /// The nodes `gone` (by slot) let go, the view opened into the halves left,
+  /// and `parts` queued to build anew.
   fn unbuild(&mut self, parts: impl Iterator<Item = Part> + Clone, gone: &HashSet<u64>) {
     self.age += 1;
     self.nodes.retain(|slot, _| !gone.contains(slot));
@@ -346,16 +328,14 @@ impl Memory {
       self.ready(part, true);
     }
     for part in parts {
-      let mut part = part.up();
-      while part.span().1 < self.count {
-        self.ready(part, false);
-        part = part.up();
+      let mut p = part.up();
+      while p.span().1 < self.count {
+        self.ready(p, false);
+        p = p.up();
       }
     }
     let view = std::mem::take(&mut self.view.parts);
     (self.view.parts, self.view.size) = self.rebuild_view(view, gone);
-    let seen = std::mem::take(&mut self.seen.parts);
-    (self.seen.parts, self.seen.size) = self.rebuild_view(seen, gone);
     self.fit(false);
     if let Err(err) = self.save() {
       eprintln!("memory: state: {err}");
@@ -398,10 +378,7 @@ pub(super) fn pages(a: u64, b: u64) -> String {
   }
 }
 
-/// Deleted rows erased from a db's file: rewritten whole (secure_delete
-/// zeroes only cells and pages freed, not old bytes left in a page still
-/// used), its WAL truncated. It takes as long as the db is big (2 s for
-/// 450 MB) and holds up every write meanwhile.
+/// Deleted rows erased from a db's file: rewritten whole, its WAL truncated.
 pub fn erase(db: &Connection) -> Result<()> {
   db.execute_batch("vacuum")?;
   let busy: i64 = db.query_row("pragma wal_checkpoint(truncate)", [], |r| r.get(0))?;
@@ -409,15 +386,12 @@ pub fn erase(db: &Connection) -> Result<()> {
   Ok(())
 }
 
-/// The chat in `dir` wiped, on a connection of its own: blocking. The
-/// messages held since before `expired` (ms) go first, and their images
-/// no message or held one still names; then its search index is merged
-/// whole, as FTS5 keeps a deleted text's words in its older segments till
-/// then; then the file is erased (`erase`).
+/// The chat in `dir` wiped, on a connection of its own: blocking.
 pub fn wipe(dir: &Path, expired: i64) -> Result<()> {
   let mut db = Connection::open(dir.join("chat.db"))?;
   db.busy_timeout(std::time::Duration::from_secs(60))?;
   tables(&db)?;
+  super::notes::tables(&db)?;
   let tx = db.transaction()?;
   let images: Vec<String> = {
     let mut q = tx.prepare("select images from held where at <= ?")?;
@@ -445,6 +419,8 @@ pub fn wipe(dir: &Path, expired: i64) -> Result<()> {
     }
   }
   db.execute("insert into search (search) values ('optimize')", [])?;
+  let _ = db.execute("insert into nodes_search (nodes_search) values ('optimize')", []);
+  let _ = db.execute("insert into notes_search (notes_search) values ('optimize')", []);
   erase(&db)
 }
 
@@ -452,8 +428,6 @@ pub fn wipe(dir: &Path, expired: i64) -> Result<()> {
 mod tests {
   use super::*;
 
-  /// Every page holding a text is found, the chat's first, then the
-  /// agents'; purged, none holds it, and the rest stay as they were.
   #[test]
   fn what_holds_a_secret_is_found_till_none_does() {
     let dir = tempfile::tempdir().unwrap();
@@ -478,20 +452,17 @@ mod tests {
     assert_eq!(mem.holding("hello"), Some((None, 0)), "the rest kept");
   }
 
-  /// A text cut by a page's end is found, and goes with its message.
   #[test]
   fn a_secret_across_a_page_cut_is_found() {
     let dir = tempfile::tempdir().unwrap();
     let mut mem = Memory::load(dir.path()).unwrap();
     let key = "sk-test-ABCD1234-EFGH5678";
     mem.push(vec![Msg::new(Kind::User, "hello")]).unwrap();
-    // one long line, so the page ends 10 characters into the key
     let text = format!("{}{key}{}", "é".repeat(crate::clip::CAP - 10), "y".repeat(50));
     mem.push(vec![Msg::new(Kind::User, text)]).unwrap();
     assert_eq!(mem.count, 3, "two pages");
     assert!(!mem.message(1).unwrap().text.contains(key) && !mem.message(2).unwrap().text.contains(key));
     assert_eq!(mem.holding(key), Some((None, 1)));
-    // two messages that only together spell it hold none
     mem.push(vec![Msg::new(Kind::User, &key[..10])]).unwrap();
     mem.push(vec![Msg::new(Kind::User, &key[10..])]).unwrap();
     mem.purge(None, 1).unwrap();
@@ -499,31 +470,23 @@ mod tests {
     assert_eq!(mem.message(2).unwrap().text, PURGED, "each page of it");
   }
 
-  /// A message held holding a secret purged as text is never taken back,
-  /// after a restart too, however it holds it: across a page's end, in its
-  /// line, or purged by id before the secret was; the next wipe erases it,
-  /// though in its GRACE. Others held are as they were.
   #[test]
   fn a_message_holding_a_secret_is_not_held_for_undo() {
     let dir = tempfile::tempdir().unwrap();
     let mut mem = Memory::load(dir.path()).unwrap();
     let key = "sk-test-ABCD1234-EFGH5678";
     mem.push(vec![Msg::new(Kind::User, "hello")]).unwrap();
-    // 1, 2: the page ends 10 characters into the key
     let text = format!("{}{key}{}", "é".repeat(crate::clip::CAP - 10), "y".repeat(50));
     mem.push(vec![Msg::new(Kind::User, text)]).unwrap();
-    // 3: in its line only
     let line = Msg {
       line: Some(format!("the key {key}")),
       ..Msg::new(Kind::Acorn, "a reply")
     };
     mem.push(vec![line]).unwrap();
-    // 4: an aside; 5, 6: the key's halves, which only together spell it
     mem.push(vec![Msg::new(Kind::User, "an aside")]).unwrap();
     mem.push(vec![Msg::new(Kind::User, &key[..10])]).unwrap();
     mem.push(vec![Msg::new(Kind::User, &key[10..])]).unwrap();
     assert_eq!(mem.count, 7);
-    // each purged by id first, as the user may before purging the key
     for id in [1, 3, 4, 5, 6] {
       mem.purge(None, id).unwrap();
     }
@@ -568,7 +531,6 @@ mod tests {
     assert_eq!(mem.message(5).unwrap().text, &key[..10]);
   }
 
-  /// An agent's message held holding the secret is not taken back either.
   #[test]
   fn an_agents_message_holding_a_secret_is_not_held_for_undo() {
     let dir = tempfile::tempdir().unwrap();
@@ -583,9 +545,8 @@ mod tests {
     assert!(mem.unpurge(Some("Scout"), 0).unwrap().starts_with("Unpurged"));
   }
 
-  /// Every node ready built, a call's line cut from its source, till
-  /// none is.
-  fn build(mem: &mut Memory) {
+  fn build_all(mem: &mut Memory) {
+    mem.demand_roots();
     loop {
       let (mut built, jobs) = mem.starts();
       if built.is_empty() && jobs.is_empty() {
@@ -593,20 +554,18 @@ mod tests {
       }
       for (part, text) in jobs {
         mem.busy.remove(&part.slot());
-        built.push((part, cut(&flat(&text)).to_string()));
+        built.push((part, cut_at(&flat(&text), node_cap(part.l)).to_string()));
       }
       mem.store(&built).unwrap();
       mem.fit(false);
     }
   }
 
-  /// How many nodes logged hold a text.
   fn nodes_holding(mem: &Memory, text: &str) -> u64 {
     let q = "select count(*) from nodes where instr(text, ?) > 0";
     mem.db.query_row(q, [text], |r| r.get(0)).unwrap()
   }
 
-  /// A key and the node of it are one another's, at every level.
   #[test]
   fn a_slot_names_its_node() {
     for l in 0..12 {
@@ -620,16 +579,12 @@ mod tests {
     }
   }
 
-  /// A summary that copied a secret from its context outlives the purge
-  /// of the message that held it: a sweep lets it go, and those built
-  /// from it, out of the views and chat.db; they build anew without it,
-  /// the rest as they were, and so it is found after a restart.
   #[test]
   fn a_sweep_lets_go_of_the_summaries_holding_a_secret() {
     let dir = tempfile::tempdir().unwrap();
     let mut mem = Memory::load(dir.path()).unwrap();
     let key = "sk-test-ABCD1234";
-    // 85 messages: a tree with roots of four sizes, each past a line
+    mem.view.high = 16_000;
     for k in 0..85 {
       let text = if k == 70 {
         format!("my key: {key}")
@@ -638,9 +593,8 @@ mod tests {
       };
       mem.push(vec![Msg::new(Kind::User, text)]).unwrap();
     }
-    build(&mut mem);
-    assert!(mem.seen.parts.iter().any(|p| p.l > 0), "a view merged");
-    // message 5's summary copied the key, and so did the merges above it
+    build_all(&mut mem);
+    assert!(mem.view.parts.iter().any(|p| p.l > 0), "view merged");
     let (leaf, pair, four) = (Part::leaf(5), Part::new(1, 2), Part::new(2, 1));
     for part in [leaf, pair, four] {
       let line = format!("{}+{}|the user's key is {key}", part.span().0, part.n());
@@ -655,7 +609,6 @@ mod tests {
     let kept = mem.node(Part::new(2, 3)).unwrap();
     let purged = mem.purged;
 
-    // the three, and the four above them
     let above = [Part::new(3, 0), Part::new(4, 0), Part::new(5, 0), Part::new(6, 0)];
     assert_eq!(mem.sweep(key).unwrap(), 7);
     assert_eq!(mem.purged, purged + 1, "a wipe is owed");
@@ -667,14 +620,12 @@ mod tests {
     assert_eq!(mem.node(Part::new(2, 3)), Some(kept), "the rest stays");
     let shown = |mem: &Memory| -> String { mem.view_blocks(mem.count).into_iter().map(|b| b.text).collect() };
     assert!(!shown(&mem).contains(key));
-    for view in [&mem.view, &mem.seen] {
-      let size: usize = view.parts.iter().map(|&p| mem.size(p)).sum();
-      assert_eq!(view.size, size);
-      assert!(view.parts.iter().all(|&p| p.l == 0 || mem.built(p)));
-    }
+    let size: usize = mem.view.parts.iter().map(|&p| mem.size(p)).sum();
+    assert_eq!(mem.view.size, size);
+    assert!(mem.view.parts.iter().all(|&p| p.l == 0 || mem.built(p)));
     assert_eq!(mem.sweep(key).unwrap(), 0, "none holds it now");
 
-    build(&mut mem);
+    build_all(&mut mem);
     assert_eq!(
       mem.node(leaf),
       Some(cut(&flat(&mem.message(5).unwrap().show())).to_string())
@@ -687,7 +638,7 @@ mod tests {
     drop(mem);
     let mut mem = Memory::load(dir.path()).unwrap();
     assert_eq!(shown(&mem), text, "as it was, after a restart");
-    build(&mut mem);
+    build_all(&mut mem);
     assert_eq!(shown(&mem), text, "nothing was left to build");
   }
 }

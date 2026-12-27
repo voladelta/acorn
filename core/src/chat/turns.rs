@@ -22,11 +22,26 @@ use tokio_util::sync::CancellationToken;
 pub const APP: &str = "app";
 pub const TIMER: &str = "timer";
 
-/// A turn's head, as a summary's is "Compaction:": one prompt serves both.
+/// A turn's head, separating the user's latest message from context.
 const HEAD: &str = "Turn: the user's new message:\n\n";
 
 /// The head of the pinned messages, after the view.
 const PINNED: &str = "Pinned messages, kept whole however old:\n\n";
+
+/// Durable memory blocks placed right after `<chat>` (before `latest` and
+/// volatile state): explicit Facts, auto-distilled Memory Notebook, and Pinned
+/// messages. Keeping them after `<chat>` ensures edits never bust `<chat>`'s
+/// KV-cache prefix.
+pub(super) fn durable_memory(chat: &Chat, from: u64) -> Vec<Block> {
+  let mut blocks = Vec::new();
+  let facts = crate::facts::prompt(&chat.me.id);
+  if !facts.is_empty() {
+    blocks.push(Block::new(facts, false));
+  }
+  blocks.extend(chat.mem.notes_prompt());
+  blocks.extend(pinned(&chat.mem, from));
+  blocks
+}
 
 /// A message whole as a call reads it: `id+0|kind: text`, its images named
 /// (+0: no summary line, which is `id+1`, can be taken for it).
@@ -177,8 +192,10 @@ impl Engine {
     }
   }
 
-  /// A call of the turn, once the summaries before its whole tail are
-  /// built.
+  /// A call of the turn: advances the sticky verbatim hot tail (`hot_from`)
+  /// only over already-built summaries so normal turns never block waiting
+  /// for compaction, and orders prompt blocks strictly static -> volatile
+  /// for maximum KV-cache reuse.
   async fn call(self: Arc<Self>) {
     let halt = {
       let mut chat = self.lock();
@@ -187,7 +204,12 @@ impl Engine {
     };
     let mut from = None;
     loop {
-      let now = self.lock().from();
+      let now = {
+        let mut chat = self.lock();
+        let now = chat.advance_from();
+        crate::compactor::pump_notes(&mut chat, false);
+        now
+      };
       if from == Some(now) {
         break;
       }
@@ -211,13 +233,18 @@ impl Engine {
       latest.imgs.extend(says.into_iter().flat_map(|s| s.imgs));
       chat.eye = chat.eye_from(from);
       chat.show();
+      // Cache-optimal block ordering:
+      // 1. <chat> compressed history (0..from) — frozen between hot_from checkpoints
+      // 2. Durable memory (Facts + Memory Notebook + Pinned) — rarely changes
+      // 3. Latest messages verbatim (from..count) — strictly append-only between checkpoints
+      // 4. Volatile tail (Agents at work + Threads + new Turn)
       let mut blocks = chat.mem.view_blocks(from);
-      blocks.extend(pinned(&chat.mem, from));
-      blocks.push(chat.at_work());
-      blocks.extend(threads);
+      blocks.extend(durable_memory(&chat, from));
       if !latest.text.is_empty() {
         blocks.push(Block::new(latest.text, true));
       }
+      blocks.push(chat.at_work());
+      blocks.extend(threads);
       blocks.push(Block::new(format!("{HEAD}{text}"), true));
       let ask = ai::Ask {
         blocks,
@@ -309,11 +336,19 @@ impl Chat {
     (reply, self.then.take())
   }
 
-  /// Where a call's messages go whole from (a message meanwhile may move
-  /// it).
+  /// Where a call's messages currently go whole from (pure read for UI state).
   pub(super) fn from(&self) -> u64 {
     let first = self.wait.first().map_or(self.mem.count, |m| m.id);
-    self.mem.whole(first.min(self.mem.first(0, memory::Side::Chat)))
+    self
+      .mem
+      .whole(self.mem.hot_from.min(first).min(self.mem.first(0, memory::Side::Chat)))
+  }
+
+  /// Advance the sticky verbatim hot tail (`hot_from`) when it exceeds the
+  /// high-water mark, snapping cleanly to an already-summarized turn boundary.
+  pub(super) fn advance_from(&mut self) -> u64 {
+    let first = self.wait.first().map_or(self.mem.count, |m| m.id);
+    self.mem.advance_hot(first)
   }
 
   /// A thread's call's answer, joined to the turn's reply (none outside

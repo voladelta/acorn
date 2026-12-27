@@ -502,10 +502,7 @@ async fn refused(res: reqwest::Response, model: &str, key: &str, cancel: &Cancel
     .as_str()
     .or_else(|| error["error"]["type"].as_str())
     .unwrap_or_default();
-  let key_error = matches!(
-    err_code,
-    "invalid_api_key" | "authentication_error" | "unauthenticated"
-  );
+  let key_error = matches!(err_code, "invalid_api_key" | "authentication_error" | "unauthenticated");
   let halt = match status {
     408 | 409 | 429 | 500..=599 => Halt::Busy,
     400 | 413 | 422 if !key_error => Halt::Fail,

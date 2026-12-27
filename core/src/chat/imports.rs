@@ -43,7 +43,10 @@ pub struct Batch {
 
 impl Batch {
   fn new(a: u64, sizes: &[usize], said: u64, spent: f64, age: u64) -> Self {
-    let micros = import::guess(a, sizes);
+    // With lazy upper-level merging, an import completes once its L0 leaf
+    // summaries are built; upper merges build on demand only when view fills.
+    let mut micros = import::guess(a, sizes);
+    micros.truncate(1);
     let open = micros.iter().map(|l| l.len() as u64).collect();
     let left = micros.iter().flatten().sum::<u64>() as f64;
     let mut batch = Self {
@@ -422,7 +425,8 @@ mod tests {
     assert_eq!(chat.mem.message(1).unwrap().text, "morning");
     assert_eq!(chat.mem.message(2).unwrap().text, "hello");
     assert!(chat.batch.is_none());
-    assert!(chat.mem.node(Part::new(1, 0)).is_some());
+    assert!(chat.mem.node(Part::leaf(1)).is_some());
+    assert!(chat.mem.node(Part::leaf(2)).is_some());
   }
 
   #[tokio::test]
@@ -486,19 +490,19 @@ mod tests {
         at: crate::now_ms(),
       });
     }
-    assert_eq!(engine.lock().importing().unwrap().open, [1, 1]);
+    assert_eq!(engine.lock().importing().unwrap().open, [1]);
     engine.lock().purge(None, 0, false);
-    assert_eq!(engine.lock().importing().unwrap().open, [2, 1]);
+    assert_eq!(engine.lock().importing().unwrap().open, [2]);
     engine.close();
     drop(engine);
     let engine = open(dir.path());
     let progress = engine.lock().importing().unwrap();
     assert_eq!(progress.why.as_deref(), Some(PAUSED));
     assert_eq!(progress.spent, 0.000125);
-    assert_eq!(progress.open, [2, 1]);
+    assert_eq!(progress.open, [2]);
     engine.lock().go(true);
     let mut chat = engine.lock();
     assert!(chat.batch.is_none() && chat.resumed().unwrap().is_none());
-    assert!(chat.mem.node(Part::new(1, 0)).unwrap().contains(crate::memory::PURGED));
+    assert!(chat.mem.node(Part::leaf(0)).unwrap().contains(crate::memory::PURGED));
   }
 }

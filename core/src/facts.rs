@@ -1,15 +1,15 @@
 //! Facts
 //! =====
 //! What the user asked an assistant to keep for good, beside the chats:
-//! facts.db in Acorn's dir, one for all assistants (each chat's own memory
-//! is its tree, `memory`). A fact is a subject's predicate's value, for
-//! everyone (every assistant sees it) or one assistant's (only it does, and
-//! it shadows everyone's of the same subject and predicate). A new value
-//! replaces the last of its slot; `many` keeps each. Every call's system
-//! prompt lists those its assistant sees, the newest within BUDGET bytes.
-//! A fact forgotten or replaced is erased for good (`memory::erase`).
+//! facts.db in Acorn's dir, one for all assistants. A fact is a subject's
+//! predicate's value, for everyone or one assistant's (shadowing everyone's
+//! of the same subject and predicate). Indexed with Porter-stemmed FTS5 so
+//! facts beyond `BUDGET` remain searchable via `search(query, scope="facts")`.
+//! Injected AFTER `<chat>` (not in static `instructions`) so adding or editing
+//! a fact never busts the `<chat>` KV cache.
 
 use crate::config;
+use crate::memory::{HITS, Hit, compile_fts, flat};
 use anyhow::Result;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -22,7 +22,17 @@ const EVERYONE: &str = "";
 const SCHEMA: &str = "pragma journal_mode = wal; pragma synchronous = normal; pragma secure_delete = on;
 create table if not exists facts (id integer primary key autoincrement, owner text not null, subject text not null, predicate text not null,
     value text not null, many integer not null, chat text not null, msg integer not null, at integer not null);
-create index if not exists facts_slot on facts (owner, subject, predicate);";
+create index if not exists facts_slot on facts (owner, subject, predicate);
+create virtual table if not exists facts_search using fts5 (
+    id unindexed, owner unindexed, subject, predicate, value, tokenize='porter unicode61'
+);
+create trigger if not exists facts_search_add after insert on facts begin
+    insert into facts_search (id, owner, subject, predicate, value) values (new.id, new.owner, new.subject, new.predicate, new.value); end;
+create trigger if not exists facts_search_drop after delete on facts begin
+    delete from facts_search where id = old.id; end;
+create trigger if not exists facts_search_change after update of subject, predicate, value on facts begin
+    delete from facts_search where id = old.id;
+    insert into facts_search (id, owner, subject, predicate, value) values (new.id, new.owner, new.subject, new.predicate, new.value); end;";
 
 static DB: Mutex<Option<Connection>> = Mutex::new(None);
 
@@ -35,6 +45,11 @@ fn db() -> Result<MappedMutexGuard<'static, Connection>> {
     let conn = Connection::open(dir.join("facts.db"))?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     conn.execute_batch(SCHEMA)?;
+    conn.execute(
+      "insert into facts_search (id, owner, subject, predicate, value)
+         select id, owner, subject, predicate, value from facts where not exists (select 1 from facts_search)",
+      [],
+    )?;
     *db = Some(conn);
   }
   Ok(MutexGuard::map(db, |db| db.as_mut().expect("opened")))
@@ -109,6 +124,7 @@ pub fn remember(me: &str, fact: Fact) -> Result<String> {
   let id = tx.last_insert_rowid();
   tx.commit()?;
   if !replaced.is_empty() {
+    let _ = db.execute("insert into facts_search (facts_search) values ('optimize')", []);
     crate::memory::erase(&db)?;
   }
   let whose = if fact.mine {
@@ -134,13 +150,12 @@ pub fn forget(me: &str, id: u64) -> Result<String> {
   {
     return Ok(format!("No fact #{id}."));
   }
+  let _ = db.execute("insert into facts_search (facts_search) values ('optimize')", []);
   crate::memory::erase(&db)?;
   Ok(format!("Forgot #{id}; it is erased from disk."))
 }
 
-/// The facts assistant `me` sees that hold `text` forgotten for good (a
-/// purge by text: each would go on into every system prompt). Answers
-/// how many went.
+/// The facts assistant `me` sees that hold `text` forgotten for good.
 pub fn purge(me: &str, text: &str) -> Result<usize> {
   let db = db()?;
   let gone = db.execute(
@@ -149,12 +164,58 @@ pub fn purge(me: &str, text: &str) -> Result<usize> {
     params![EVERYONE, me, text, key(text)],
   )?;
   if gone > 0 {
+    let _ = db.execute("insert into facts_search (facts_search) values ('optimize')", []);
     crate::memory::erase(&db)?;
   }
   Ok(gone)
 }
 
-/// The facts assistant `me` sees, for its system prompt (none: "").
+/// Search facts visible to assistant `me` using Porter-stemmed FTS5 + BM25 OR-fallback.
+pub fn search(me: &str, query: &str, limit: usize) -> Vec<Hit> {
+  let Some(compiled) = compile_fts(query) else {
+    return Vec::new();
+  };
+  let limit = limit.clamp(1, HITS);
+  let Ok(db) = db() else {
+    return Vec::new();
+  };
+  let run = |fts: &str| -> Vec<Hit> {
+    let sql = "select f.id, f.owner, f.subject, f.predicate, f.value
+               from facts_search fs
+               join facts f on f.id = fs.id
+               where facts_search match ?1 and f.owner in (?2, ?3)
+               order by bm25(facts_search), f.id desc
+               limit ?4";
+    db.prepare_cached(sql)
+      .and_then(|mut q| {
+        q.query_map(params![fts, EVERYONE, me, limit], |r| {
+          let id: i64 = r.get(0)?;
+          let own = r.get::<_, String>(1)? != EVERYONE;
+          let subject: String = r.get(2)?;
+          let predicate: String = r.get(3)?;
+          let value: String = r.get(4)?;
+          Ok(Hit {
+            label: format!("#{id}"),
+            snippet: format!(
+              "{subject} / {predicate}: {}{}",
+              flat(&value),
+              if own { " (yours)" } else { "" }
+            ),
+          })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()
+      })
+      .unwrap_or_default()
+  };
+  let hits = run(&compiled.strict);
+  if !hits.is_empty() {
+    return hits;
+  }
+  compiled.relaxed.as_deref().map_or_default(run)
+}
+
+/// The facts assistant `me` sees (none: ""). Injected after `<chat>` so
+/// fact updates never invalidate the `<chat>` KV cache.
 pub fn prompt(me: &str) -> String {
   let rows = db().and_then(|db| {
     let mut q =
@@ -186,7 +247,7 @@ pub fn prompt(me: &str) -> String {
     .map(|(id, own, subject, predicate, value, _)| {
       format!(
         "#{id} {subject} / {predicate}: {}{}\n",
-        crate::memory::flat(value),
+        flat(value),
         if *own { " (yours)" } else { "" }
       )
     })
@@ -203,10 +264,10 @@ pub fn prompt(me: &str) -> String {
   let older = if from == 0 {
     String::new()
   } else {
-    format!("({from} older facts are not shown.)\n")
+    format!("({from} older facts are not shown; use search(query, scope=\"facts\") to find them.)\n")
   };
   format!(
-    "\n\n# Facts\n\nWhat the user asked you to keep (remember, forget), oldest first, as \"#id subject / predicate: value\"; \"(yours)\" marks a fact for you alone, not every assistant. A fact holds until the user changes it.\n\n{older}{}",
+    "# Facts\n\nWhat the user asked you to keep (remember, forget), oldest first, as \"#id subject / predicate: value\"; \"(yours)\" marks a fact for you alone, not every assistant. A fact holds until the user changes it.\n\n{older}{}\n",
     lines[from..].concat()
   )
 }

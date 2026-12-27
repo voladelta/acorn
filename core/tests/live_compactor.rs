@@ -91,7 +91,9 @@ async fn which_facts_survive_each_level() {
   unsafe {
     std::env::set_var("ACORN_DIR", dir.path().join("home"));
     std::env::set_var("ACORN_CHATS", dir.path().join("chats"));
-    std::env::set_var("ACORN_COMPACTOR", "low");
+    if std::env::var("ACORN_COMPACTOR").is_err() {
+      std::env::set_var("ACORN_COMPACTOR", "none");
+    }
   }
   let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
   assert!(hub::listen(tx));
@@ -107,6 +109,8 @@ async fn which_facts_survive_each_level() {
       .map(|(k, (text, _))| Msg::new(Kind::User, format!("{text}{}", filler(k + 1))))
       .collect();
     chat.mem.push(msgs).unwrap();
+    // Demand full tree roots (L0..L4) so this probe measures fact survival at every level.
+    chat.mem.demand_roots();
     chat.pump();
     chat.mem.count
   };
@@ -125,7 +129,7 @@ async fn which_facts_survive_each_level() {
   }
   let chat = engine.lock();
   println!(
-    "\n=== built in {:.0} s, {} messages ===",
+    "\n=== built in {:.1} s, {} messages ===",
     began.elapsed().as_secs_f64(),
     count
   );
@@ -145,7 +149,7 @@ async fn which_facts_survive_each_level() {
       if chat
         .mem
         .source(part)
-        .is_some_and(|source| source.len() > acorn_core::memory::NODE)
+        .is_some_and(|source| source.len() > acorn_core::memory::node_cap(part.l))
       {
         compacted += 1;
       }
@@ -179,13 +183,24 @@ async fn which_facts_survive_each_level() {
       println!("level {l}: {kept_total}/{of_total} fact values still named verbatim");
     }
   }
-  let (calls, micros): (i64, i64) = chat
+  let (calls, input, cached, output, micros): (i64, i64, i64, i64, i64) = chat
     .mem
     .db
-    .query_row("select count(*), coalesce(sum(micros), 0) from uses", [], |r| {
-      Ok((r.get(0)?, r.get(1)?))
-    })
+    .query_row(
+      "select count(*), coalesce(sum(input), 0), coalesce(sum(read), 0), coalesce(sum(output), 0), coalesce(sum(micros), 0) from uses",
+      [],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )
     .unwrap();
-  println!("\ncost: {calls} compaction calls, ${:.4}", micros as f64 / 1e6);
+  let total_in = input + cached;
+  let cache_pct = if total_in > 0 {
+    (cached as f64 / total_in as f64) * 100.0
+  } else {
+    0.0
+  };
+  println!(
+    "\ncost: {calls} compaction calls, in={input} new + {cached} cached ({cache_pct:.1}% cache), out={output}, ${:.4}",
+    micros as f64 / 1e6
+  );
   println!("{compacted} nodes needed compaction, {} retries", calls - compacted);
 }

@@ -15,19 +15,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-/// The bytes past which a chat's view merges to half (`memory` HIGH): 2 MB
-/// at most, ~500k tokens, fits a 1M context window (a recall eval: 83% at
-/// 128 KB, 100% at 2 MB); less, if set, down to 32 KB: a line is up to
-/// `memory::NODE` bytes and a view merges whole lines only, so one set to
-/// a few lines' bytes would stay over them.
+/// Default view byte cap (512 KB, ~130k-170k tokens): keeps context sharp and
+/// fast while allowing overrides from `LEAST_VIEW` (32 KB) up to `MOST_VIEW` (2 MB).
+const DEFAULT_VIEW: usize = 512_000;
 const MOST_VIEW: usize = 2_000_000;
 const LEAST_VIEW: usize = 32_000;
 
 /// The `view` setting, as bytes: within LEAST_VIEW and MOST_VIEW; none or
-/// not a number: MOST_VIEW.
+/// not a number: DEFAULT_VIEW.
 fn view(set: &str) -> usize {
   let bytes = set.trim().parse().ok().filter(|&v: &usize| v > 0);
-  bytes.map_or(MOST_VIEW, |v| v.clamp(LEAST_VIEW, MOST_VIEW))
+  bytes.map_or(DEFAULT_VIEW, |v| v.clamp(LEAST_VIEW, MOST_VIEW))
 }
 
 /// Default Responses API base URL (DeepSeek).
@@ -140,7 +138,7 @@ impl Config {
       llm_api_key,
       llm_model,
       llm_reasoning_effort,
-      compactor: run("compactor", &get("compactor", "low"))?,
+      compactor: run("compactor", &get("compactor", "none"))?,
       agents: if agents.is_empty() {
         None
       } else {
@@ -268,9 +266,9 @@ mod tests {
   #[test]
   fn a_view_is_set_within_its_bounds() {
     for (set, bytes) in [
-      ("", MOST_VIEW),
-      ("0", MOST_VIEW),
-      ("lots", MOST_VIEW),
+      ("", DEFAULT_VIEW),
+      ("0", DEFAULT_VIEW),
+      ("lots", DEFAULT_VIEW),
       ("600", LEAST_VIEW),
       ("128000", 128_000),
       (" 128000 ", 128_000),

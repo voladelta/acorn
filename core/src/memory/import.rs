@@ -105,6 +105,9 @@ impl Memory {
       .sides
       .extend((self.count..self.count + n as u64).map(|i| (i, super::Side::Import)));
     self.publish(n as u64);
+    // Imported chats are historical archives, not live hot turns.
+    self.hot_from = self.count;
+    self.save()?;
     Ok(())
   }
 }
@@ -150,6 +153,7 @@ mod tests {
 
     let mut mem = Memory::load(dir.path()).unwrap();
     assert_eq!(mem.count, 4);
+    assert_eq!(mem.hot_from, 4);
     assert_eq!(
       mem
         .db
@@ -207,52 +211,17 @@ mod tests {
   }
 
   #[test]
-  fn reload_keeps_seen_at_its_frontier_while_import_is_unbuilt() {
+  fn compaction_blocks_follow_view_across_reload_with_unbuilt_import() {
     let dir = tempfile::tempdir().unwrap();
     let mut mem = Memory::load(dir.path()).unwrap();
     mem
       .push(vec![Msg::new(Kind::User, "chat 0"), Msg::new(Kind::Acorn, "chat 1")])
       .unwrap();
     mem
-      .store(&[(Part::new(0, 0), "0".into()), (Part::new(0, 1), "1".into())])
-      .unwrap();
-    mem.fit(false);
-    assert_eq!(mem.seen.end(), 2);
-    mem.begin_import().unwrap();
-    mem
-      .stage_import(vec![
-        crate::import::Msg {
-          kind: Kind::User,
-          text: "imported 0".into(),
-          date: "2026-01-01T00:00:00Z".into(),
-          more: false,
-        },
-        crate::import::Msg {
-          kind: Kind::Acorn,
-          text: "imported 1".into(),
-          date: "2026-01-01T00:01:00Z".into(),
-          more: false,
-        },
+      .store(&[
+        (Part::new(0, 0), "summary 0".into()),
+        (Part::new(0, 1), "summary 1".into()),
       ])
-      .unwrap();
-    mem.finish_import(2).unwrap();
-    mem.fit(false);
-    assert_eq!(mem.seen.end(), 2);
-    drop(mem);
-    let mem = Memory::load(dir.path()).unwrap();
-    assert_eq!(mem.count, 4);
-    assert_eq!(mem.seen.end(), 2);
-  }
-
-  #[test]
-  fn reload_caches_nodes_past_seen_when_view_already_merged_them() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut mem = Memory::load(dir.path()).unwrap();
-    mem
-      .push(vec![Msg::new(Kind::User, "chat 0"), Msg::new(Kind::Acorn, "chat 1")])
-      .unwrap();
-    mem
-      .store(&[(Part::new(0, 0), "0".into()), (Part::new(0, 1), "1".into())])
       .unwrap();
     mem.fit(false);
     mem.begin_import().unwrap();
@@ -280,35 +249,18 @@ mod tests {
       .store(&[
         (Part::new(0, 4), "summary 4".into()),
         (Part::new(0, 5), "summary 5".into()),
-        (Part::new(1, 2), "merged 4-5".into()),
-      ])
-      .unwrap();
-    // Force chat view to merge (1, 2) while seen stays at 2 due to unbuilt import 2..4.
-    mem.view.high = 1;
-    mem.fit(true);
-    assert!(mem.view.parts.contains(&Part::new(1, 2)));
-    assert_eq!(mem.seen.end(), 2);
-    drop(mem);
-
-    let mut mem = Memory::load(dir.path()).unwrap();
-    assert_eq!(mem.seen.end(), 2);
-    assert!(mem.built(Part::leaf(4)));
-    assert!(mem.built(Part::leaf(5)));
-    assert!(mem.built(Part::new(1, 2)));
-
-    mem
-      .store(&[
-        (Part::new(0, 2), "summary 2".into()),
-        (Part::new(0, 3), "summary 3".into()),
       ])
       .unwrap();
     mem.fit(false);
-    assert_eq!(mem.seen.end(), 6);
+    drop(mem);
+
+    let mem = Memory::load(dir.path()).unwrap();
     let blocks: String = mem
       .compaction_blocks(Part::leaf(6))
       .into_iter()
       .map(|b| b.text)
       .collect();
+    assert!(blocks.contains("summary 0"));
     assert!(blocks.contains("summary 4"));
     assert!(blocks.contains("summary 5"));
   }

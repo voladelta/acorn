@@ -356,9 +356,7 @@ impl Building {
       }
       Some("function_call") => {
         if let Body::Call { named, args } = &mut self.body {
-          if !*named
-            && let Some(name) = item["name"].as_str().filter(|s| !s.is_empty())
-          {
+          if !*named && let Some(name) = item["name"].as_str().filter(|s| !s.is_empty()) {
             on(Kind::Tool, &format!("{name} "), true);
             *named = true;
           }
@@ -391,9 +389,7 @@ impl Building {
       Body::Thought(text) if !text.is_empty() && reasoning_text(&self.item).is_empty() => {
         self.item["content"] = json!([{"type": "reasoning_text", "text": text}]);
       }
-      Body::Call { args, .. }
-        if !args.is_empty() && self.item["arguments"].as_str().is_none_or(str::is_empty) =>
-      {
+      Body::Call { args, .. } if !args.is_empty() && self.item["arguments"].as_str().is_none_or(str::is_empty) => {
         self.item["arguments"] = Value::String(args);
       }
       _ => {}
@@ -590,10 +586,7 @@ impl Got {
     if status == "incomplete" {
       let used_input = response["usage"]["input_tokens"].as_u64().unwrap_or(0);
       if used_input > 0 && CONTEXT_TOKENS.saturating_sub(used_input) < LEAST_OUTPUT_TOKENS {
-        return (
-          Halt::Fail,
-          "context window left too little room for output".into(),
-        );
+        return (Halt::Fail, "context window left too little room for output".into());
       }
       let reason = response["incomplete_details"]["reason"]
         .as_str()

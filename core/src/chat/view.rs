@@ -160,8 +160,11 @@ impl Chat {
     }
   }
 
-  /// The tree's roots: the chat in the fewest blocks.
+  /// The tree's roots: the chat in the fewest blocks. Demands lazy upper-level
+  /// merges on the root chain so Overview displays full top-level summaries.
   pub(super) fn root(&mut self) {
+    self.mem.demand_roots();
+    self.pump();
     let parts: Vec<Seg> = memory::roots(self.mem.count)
       .into_iter()
       .map(|p| (p.span().0, p.n()))

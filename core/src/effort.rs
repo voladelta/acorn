@@ -16,13 +16,7 @@ pub enum Effort {
   Max,
 }
 
-pub const EFFORTS: [Effort; 5] = [
-  Effort::None,
-  Effort::Low,
-  Effort::Medium,
-  Effort::High,
-  Effort::Max,
-];
+pub const EFFORTS: [Effort; 5] = [Effort::None, Effort::Low, Effort::Medium, Effort::High, Effort::Max];
 
 impl Effort {
   pub const fn as_str(self) -> &'static str {
