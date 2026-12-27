@@ -117,8 +117,6 @@ fn compacted_views_cover_every_prefix_even_after_a_rewind() {
   }
   mem.purge(None, 1).unwrap();
   build(&mut mem);
-  let ctx = mem.compaction_blocks(Part::leaf(mem.count - 1));
-  assert!(!ctx.is_empty());
   drop(mem);
   let mem = Memory::load(home.path()).unwrap();
   for end in 0..=mem.count {

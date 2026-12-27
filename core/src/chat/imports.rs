@@ -217,7 +217,7 @@ impl Engine {
         let mut chat = self.lock();
         let a = chat.mem.count;
         chat.mem.finish_import(said)?;
-        chat.mem.paused = false;
+        chat.mem.compaction.set_imports_paused(false);
         chat.batch = Some(Batch::new(a, &sizes, said, 0.0, chat.mem.age));
         chat.show();
         chat.pump();
@@ -326,14 +326,14 @@ impl Chat {
       })
       .optional()?;
     Ok(row.map(|(a, b, said, spent, paused)| {
-      self.mem.paused = paused;
+      self.mem.compaction.set_imports_paused(paused);
       self.batch_of(a, b, said, spent)
     }))
   }
 
   /// Why the import's summaries wait, as told and kept (None: they build).
   fn paused(&self) -> Option<String> {
-    self.mem.paused.then(|| PAUSED.into())
+    self.mem.compaction.imports_paused().then(|| PAUSED.into())
   }
 
   /// An import's progress, as told.
@@ -353,7 +353,7 @@ impl Chat {
   /// As the views change: the state; done when all are built.
   pub(super) fn progress(&mut self) {
     let Some(batch) = &self.batch else { return };
-    if self.mem.done {
+    if self.mem.compaction.is_stopped() {
       return;
     }
     if batch.open.iter().all(|&n| n == 0) {
@@ -385,7 +385,7 @@ impl Chat {
     if let Err(err) = self.mem.db.execute("update import_batch set paused = ?", [!on]) {
       return format!("The import could not be updated: {err}");
     }
-    self.mem.paused = !on;
+    self.mem.compaction.set_imports_paused(!on);
     if !on {
       for (call, _, kind) in &self.compactions {
         if *kind == crate::Served::Import {

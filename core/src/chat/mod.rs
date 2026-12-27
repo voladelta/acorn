@@ -326,7 +326,7 @@ impl Engine {
   pub fn close(&self) {
     let mut chat = self.lock();
     chat.stop();
-    chat.mem.done = true;
+    chat.mem.compaction.stop();
     for (call, _, _) in &chat.compactions {
       call.stop();
     }

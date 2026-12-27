@@ -10,9 +10,9 @@
 //! (every call's, or why there was none) sent to its asker; one that
 //! asked for an import begins it.
 
-use super::{Calling, Chat, Engine, Phase, Span, veil};
+use super::{Calling, Chat, Engine, Eye, Phase, Span, veil};
 use crate::ai::{self, Event as AiEvent};
-use crate::memory::{self, Msg};
+use crate::memory::{self, Budget, Msg, PlanInput};
 use crate::wire::{Event, Live, live_push};
 use crate::{Block, Kind, Served, config};
 use std::sync::Arc;
@@ -25,70 +25,8 @@ pub const TIMER: &str = "timer";
 /// A turn's head, separating the user's latest message from context.
 const HEAD: &str = "Turn: the user's new message:\n\n";
 
-/// The head of the pinned messages, after the view.
-const PINNED: &str = "Pinned messages, kept whole however old:\n\n";
-
-/// Durable memory blocks placed right after `<chat>` (before `latest` and
-/// volatile state): explicit Facts, auto-distilled Memory Notebook, and Pinned
-/// messages. Keeping them after `<chat>` ensures edits never bust `<chat>`'s
-/// KV-cache prefix.
-pub(super) fn durable_memory(chat: &Chat, from: u64) -> Vec<Block> {
-  let mut blocks = Vec::new();
-  let facts = crate::facts::prompt(&chat.me.id);
-  if !facts.is_empty() {
-    blocks.push(Block::new(facts, false));
-  }
-  blocks.extend(chat.mem.notes_prompt());
-  blocks.extend(pinned(&chat.mem, from));
-  blocks
-}
-
-/// A message whole as a call reads it: `id+0|kind: text`, its images named
-/// (+0: no summary line, which is `id+1`, can be taken for it).
-pub(super) fn whole_line(root: &memory::Root) -> String {
-  format!("{}+0|{}\n", root.i, root.show())
-}
-
-/// Every message from `from` on, whole, but the pages of those `new`
-/// (the turn's, told apart): what came between or after them (a reminder,
-/// a note, the reply to a message left as the call ended) kept with the
-/// rest.
-pub(super) fn latest(mem: &memory::Memory, from: u64, new: &[Span]) -> crate::Say {
-  let mut say = crate::Say::default();
-  for id in from..mem.count {
-    if new.iter().any(|m| (m.id..m.end).contains(&id)) {
-      continue;
-    }
-    if let Some(root) = mem.message(id) {
-      if say.text.is_empty() {
-        say
-          .text
-          .push_str("The chat's latest messages, whole, not summarized yet:\n\n");
-      }
-      say.text.push_str(&whole_line(&root));
-      say.imgs.extend(mem.images(id));
-    }
-  }
-  say
-}
-
-/// The pinned messages, as a call reads them after the view: each whole,
-/// however old, its images named; one from `from` on, whole in the call
-/// anyway (`latest`), only named. None: nothing pinned.
-pub(super) fn pinned(mem: &memory::Memory, from: u64) -> Option<Block> {
-  let lines: String = mem
-    .pinned()
-    .iter()
-    .map(|root| {
-      if root.i < from {
-        whole_line(root)
-      } else {
-        format!("{}+0|(whole among the latest messages)\n", root.i)
-      }
-    })
-    .collect();
-  (!lines.is_empty()).then(|| Block::new(format!("{PINNED}{lines}\n"), false))
-}
+/// Estimated byte overhead of tool JSON schemas in a main chat request.
+const TOOL_SPEC_BYTES: usize = 12_000;
 
 impl Engine {
   /// A message from the person (its images and other media first put in
@@ -229,29 +167,43 @@ impl Engine {
         .map(|m| chat.mem.say(m.id.max(from), m.end))
         .collect();
       let text = says.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n");
-      let mut latest = latest(&chat.mem, from, &msgs);
-      latest.imgs.extend(says.into_iter().flat_map(|s| s.imgs));
-      chat.eye = chat.eye_from(from);
+      let turn_block = Block::new(format!("{HEAD}{text}"), true);
+      let at_work = chat.at_work();
+      let share = chat.share();
+      let threads_bytes: usize = threads.iter().map(|b| b.text.len()).sum();
+      let mandatory_bytes =
+        share.system.len() + TOOL_SPEC_BYTES + at_work.text.len() + threads_bytes + turn_block.text.len();
+      let facts = crate::facts::prompt(&chat.me.id);
+      let excluded: Vec<(u64, u64)> = msgs.iter().map(|m| (m.id, m.end)).collect();
+      let plan = chat.mem.plan(&PlanInput {
+        from,
+        exclude: &excluded,
+        mandatory_bytes,
+        facts: &facts,
+        budget: Budget::for_view(chat.mem.view.high),
+      });
+      // UI `Eye` and model prompt share the exact same planned history partition.
+      chat.eye = Eye {
+        parts: plan.eye_segments(),
+        from: plan.from,
+      };
       chat.show();
-      // Cache-optimal block ordering:
+      // Cache-optimal block ordering from `ContextPlan`:
       // 1. <chat> compressed history (0..from) — frozen between hot_from checkpoints
-      // 2. Durable memory (Facts + Memory Notebook + Pinned) — rarely changes
+      // 2. Durable memory (Facts + Memory Notebook + Pinned)
       // 3. Latest messages verbatim (from..count) — strictly append-only between checkpoints
       // 4. Volatile tail (Agents at work + Threads + new Turn)
-      let mut blocks = chat.mem.view_blocks(from);
-      blocks.extend(durable_memory(&chat, from));
-      if !latest.text.is_empty() {
-        blocks.push(Block::new(latest.text, true));
-      }
-      blocks.push(chat.at_work());
+      let (mut blocks, mut imgs) = plan.render_blocks(&chat.mem);
+      imgs.extend(says.into_iter().flat_map(|s| s.imgs));
+      blocks.push(at_work);
       blocks.extend(threads);
-      blocks.push(Block::new(format!("{HEAD}{text}"), true));
+      blocks.push(turn_block);
       let ask = ai::Ask {
         blocks,
-        imgs: latest.imgs,
+        imgs,
         tools: Some(chat.kit(None)),
         meter: Some(chat.meter(Served::Chat)),
-        ..chat.share()
+        ..share
       };
       let call = ai::ask(ask, chat.on_events(None));
       chat.phase = Phase::Calling {
@@ -332,7 +284,11 @@ impl Chat {
     self.spent();
     self.after();
     self.change();
-    let reply = self.reply.take().filter(|_| !self.mem.done).zip(self.with.clone());
+    let reply = self
+      .reply
+      .take()
+      .filter(|_| !self.mem.compaction.is_stopped())
+      .zip(self.with.clone());
     (reply, self.then.take())
   }
 
@@ -711,7 +667,10 @@ mod tests {
     let dir = tempfile::tempdir().unwrap();
     let engine = crate::chat::tests::open(dir.path());
     let mut chat = engine.lock();
-    assert_eq!(pinned(&chat.mem, 0), None, "no pins: the call as it was");
+    assert!(
+      memory::format_pinned(&chat.mem, 0).is_empty(),
+      "no pins: the call as it was"
+    );
     let spec = chat.push(
       None,
       Kind::User,
@@ -724,10 +683,12 @@ mod tests {
     chat.pin(None, false).unwrap();
     chat.pin(Some(plan.id), false).unwrap();
     assert_eq!(
-      pinned(&chat.mem, plan.id).unwrap().text,
+      memory::format_pinned(&chat.mem, plan.id),
       format!(
-        "{PINNED}{}+0|user: Spec: three endpoints.\nKeep at it until the tests pass.\n{}+0|(whole among the latest messages)\n\n",
-        spec.id, plan.id
+        "{}{}+0|user: Spec: three endpoints.\nKeep at it until the tests pass.\n{}+0|(whole among the latest messages)\n\n",
+        memory::PINNED_HEAD,
+        spec.id,
+        plan.id
       )
     );
     assert_eq!(
@@ -794,7 +755,15 @@ mod tests {
     engine.lock().push(None, Kind::Note, "a notice");
     engine.clone().ended(call, halt).await;
     let chat = engine.lock();
-    let tail = latest(&chat.mem, chat.from(), &chat.wait);
+    let exclude: Vec<(u64, u64)> = chat.wait.iter().map(|s| (s.id, s.end)).collect();
+    let plan = chat.mem.plan(&PlanInput {
+      from: chat.from(),
+      exclude: &exclude,
+      mandatory_bytes: 0,
+      facts: "",
+      budget: Budget::for_view(chat.mem.view.high),
+    });
+    let tail = memory::format_recent(&chat.mem, &plan.recent);
     assert!(tail.text.contains("the reply"));
     assert!(tail.text.contains("a notice"));
     assert!(!tail.text.contains("cut in"));
@@ -806,7 +775,14 @@ mod tests {
     let engine = crate::chat::tests::open(dir.path());
     let mut chat = engine.lock();
     assert_eq!(chat.from(), 0);
-    assert!(latest(&chat.mem, 0, &[]).text.is_empty());
+    let plan0 = chat.mem.plan(&PlanInput {
+      from: 0,
+      exclude: &[],
+      mandatory_bytes: 0,
+      facts: "",
+      budget: Budget::for_view(chat.mem.view.high),
+    });
+    assert!(plan0.recent.is_empty());
     chat
       .mem
       .push(vec![
@@ -816,7 +792,15 @@ mod tests {
       .unwrap();
     chat.wait.push(Span { id: 1, end: 2 });
     assert_eq!(chat.from(), 0);
-    let tail = latest(&chat.mem, chat.from(), &chat.wait);
+    let exclude: Vec<(u64, u64)> = chat.wait.iter().map(|s| (s.id, s.end)).collect();
+    let plan = chat.mem.plan(&PlanInput {
+      from: chat.from(),
+      exclude: &exclude,
+      mandatory_bytes: 0,
+      facts: "",
+      budget: Budget::for_view(chat.mem.view.high),
+    });
+    let tail = memory::format_recent(&chat.mem, &plan.recent);
     assert!(
       tail
         .text
@@ -824,7 +808,14 @@ mod tests {
     );
     assert!(!tail.text.contains("1+0|"));
     assert!(tail.imgs.is_empty());
-    assert!(latest(&chat.mem, 2, &[]).text.is_empty());
+    let plan_end = chat.mem.plan(&PlanInput {
+      from: 2,
+      exclude: &[],
+      mandatory_bytes: 0,
+      facts: "",
+      budget: Budget::for_view(chat.mem.view.high),
+    });
+    assert!(plan_end.recent.is_empty());
   }
 
   #[tokio::test]

@@ -767,12 +767,15 @@ impl Engine {
       return Err("Stopped.".into());
     }
     let chat = self.lock();
-    let latest = super::turns::latest(&chat.mem, from, &[]);
-    let mut blocks = chat.mem.view_blocks(from);
-    blocks.extend(super::turns::durable_memory(&chat, from));
-    if !latest.text.is_empty() {
-      blocks.push(Block::new(latest.text, true));
-    }
+    let facts = crate::facts::prompt(&chat.me.id);
+    let plan = chat.mem.plan(&memory::PlanInput {
+      from,
+      exclude: &[],
+      mandatory_bytes: chat.share().system.len() + 8_192,
+      facts: &facts,
+      budget: memory::Budget::for_view(chat.mem.view.high),
+    });
+    let (blocks, _) = plan.render_blocks(&chat.mem);
     Ok(View {
       blocks,
       since: chat.secrets.len(),

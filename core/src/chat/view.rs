@@ -44,14 +44,17 @@ impl Chat {
     self.all(Event::State(state));
   }
 
-  /// What the agent saw before message `from`.
+  /// What the agent saw before message `from` — derived from the exact same
+  /// contiguous `Memory::partition` used to build `<chat>` blocks.
   pub(super) fn eye_from(&self, from: u64) -> Eye {
-    let (whole, boundary) = memory::prefix(&self.mem.view.parts, from);
-    let parts = whole
-      .iter()
-      .copied()
-      .chain(boundary)
-      .map(|p| (p.span().0, p.n()))
+    let parts = self
+      .mem
+      .partition(from)
+      .into_iter()
+      .map(|seg| {
+        let (a, b) = seg.span();
+        (a, b - a)
+      })
       .collect();
     Eye { parts, from }
   }

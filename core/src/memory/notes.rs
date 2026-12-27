@@ -74,8 +74,33 @@ pub(super) fn tables(db: &Connection) -> rusqlite::Result<()> {
   )
 }
 
+/// Normalize a topic key: lowercase, collapse whitespace, and strip any stray
+/// bracketed message-reference suffixes (`[m28]`, `[#1..5]`) the distiller may
+/// echo from `<existing_notes>` so updates always supersede in place.
 fn topic_key(raw: &str) -> String {
-  raw.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+  let mut cleaned = String::with_capacity(raw.len());
+  let mut rest = raw;
+  while let Some(open) = rest.find('[') {
+    cleaned.push_str(&rest[..open]);
+    let after = &rest[open + 1..];
+    if let Some(close) = after.find(']') {
+      let inner = after[..close].trim();
+      let is_msg_ref = inner
+        .strip_prefix(['m', 'M', '#'])
+        .is_some_and(|s| s.chars().next().is_some_and(|c| c.is_ascii_digit()));
+      if !is_msg_ref {
+        cleaned.push('[');
+        cleaned.push_str(&after[..=close]);
+      }
+      rest = &after[close + 1..];
+    } else {
+      cleaned.push_str(&rest[open..]);
+      rest = "";
+      break;
+    }
+  }
+  cleaned.push_str(rest);
+  cleaned.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 /// Whether a message carries conversational substance worth distilling
@@ -100,7 +125,7 @@ impl Memory {
   /// or `None` if already running, done, or below threshold.
   /// When `force` is true, distills any pending substantive messages immediately.
   pub fn next_distill(&self, force: bool) -> Option<(u64, u64)> {
-    if self.done || !matches!(self.distill, Distill::Idle) {
+    if self.compaction.is_stopped() || !matches!(self.distill, Distill::Idle) {
       return None;
     }
     let start = self.notes_cursor.min(self.count);
@@ -158,7 +183,10 @@ impl Memory {
     if !existing.is_empty() {
       prompt.push_str("<existing_notes>\n");
       for n in existing.iter().rev().take(60).rev() {
-        prompt.push_str(&format!("- {} [m{}]: {}\n", n.topic, n.to_msg, n.text));
+        prompt.push_str(&format!(
+          "- topic=\"{}\" (last msg {}): {}\n",
+          n.topic, n.to_msg, n.text
+        ));
       }
       prompt.push_str("</existing_notes>\n\n");
     }
@@ -397,9 +425,9 @@ Given <existing_notes> (optional) and <messages>, output ONLY a JSON array of no
 
 Rules:
 - Keep ONLY durable facts, preferences, decisions, people, dates, schedules, project configs, identifiers, paths, ports, prices, constraints, and rules.
-- Skip ephemeral chatter, greetings, status updates, and temporary tool steps. If nothing is durable, output [].
+- Skip ephemeral chatter, greetings, status updates, fleeting moment-in-time remarks (e.g. \"stepping into a meeting now\"), and temporary tool steps. If nothing new or durable changed, output [].
 - Copy exact literal values (names, numbers, dates, IDs, ports, paths, versions, prices) verbatim AND include plain category words so semantic queries find them (e.g. \"car vehicle maintenance APK inspection\").
-- Reuse an existing topic key from <existing_notes> whenever a message updates, corrects, or adds to that topic; write the complete up-to-date note for that topic.
+- Reuse the exact topic string from <existing_notes> whenever a message updates, corrects, or adds to that topic (never put message numbers like [m28] inside topic); write the complete up-to-date note for that topic, and do not re-emit unchanged existing notes.
 - Use {\"topic\": \"...\", \"delete\": true} only when the user explicitly retracts a previous note.
 - Output valid JSON array only, no prose.";
 
@@ -429,15 +457,19 @@ mod tests {
     assert_eq!(mem.notes_cursor, 2);
     assert_eq!(mem.all_notes().len(), 2);
 
-    // Updating the same topic supersedes in place and widens span.
-    let update =
-      r#"[{"topic": "Staging  Database", "text": "Staging DB on staging-db.internal moved to port 5434", "msg": 2}]"#;
+    // Updating the same topic — even if the model echoes `[mXX]` suffixes —
+    // supersedes in place without creating duplicate rows.
+    let update = r#"[{"topic": "Staging  Database [m0] [m2]", "text": "Staging DB on staging-db.internal moved to port 5434", "msg": 2}]"#;
     assert_eq!(mem.apply_distill(2, 3, update).unwrap(), 1);
     let notes = mem.all_notes();
     assert_eq!(notes.len(), 2);
     let db = notes.iter().find(|n| n.topic == "staging database").unwrap();
     assert!(db.text.contains("5434") && !db.text.contains("5433"));
     assert_eq!((db.from_msg, db.to_msg), (0, 2));
+    assert_eq!(
+      topic_key("clinic vaccine deliveries [m28] [#1..5]"),
+      "clinic vaccine deliveries"
+    );
 
     // Semantic/stemmed FTS search over notes.
     let hits = mem.search_notes("vehicle maintenance budget", 5);

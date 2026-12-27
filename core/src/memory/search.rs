@@ -240,12 +240,39 @@ impl Memory {
     let end = if log == CHAT { self.count } else { u64::MAX >> 1 };
     let limit = opts.limit.clamp(1, HITS);
     let run = |fts: &str, sort: Sort| -> Vec<Hit> {
+      // Order by true event timestamp (`m.date`), breaking ties by insertion id (`s.i`),
+      // so old imported archives appended later never outrank newer live messages.
       let order = match sort {
-        Sort::Relevance => "bm25(search), s.i desc",
-        Sort::Recent => "s.i desc",
+        Sort::Relevance => "bm25(search), m.date desc, s.i desc",
+        Sort::Recent => "m.date desc, s.i desc",
       };
+      // Exclude memory-retrieval tool calls (`search`, `unfold`, `date`) and their
+      // `echo` replies from default search so past search snippets never pollute
+      // future search results. Still searchable when explicitly filtering by
+      // `KindFilter::Only(Kind::Tool | Kind::Echo)`.
+      const NO_RETRIEVAL_ECHOES: &str = "
+           and not (
+             m.kind = 'tool'
+             and (
+               m.text like 'search %' or m.text like 'search(%'
+               or m.text like 'unfold %' or m.text like 'unfold(%'
+               or m.text like 'date %' or m.text like 'date(%'
+             )
+           )
+           and not (
+             m.kind = 'echo'
+             and exists (
+               select 1 from msgs p
+               where p.log = m.log and p.i = m.i - 1 and p.kind = 'tool'
+                 and (
+                   p.text like 'search %' or p.text like 'search(%'
+                   or p.text like 'unfold %' or p.text like 'unfold(%'
+                   or p.text like 'date %' or p.text like 'date(%'
+                 )
+             )
+           )";
       let kind_clause = match opts.kind {
-        KindFilter::All => "",
+        KindFilter::All => NO_RETRIEVAL_ECHOES,
         KindFilter::Chat => "and m.kind in ('user', 'unii', 'work', 'note')",
         KindFilter::Only(k) => match k {
           Kind::User => "and m.kind = 'user'",
@@ -260,7 +287,7 @@ impl Memory {
       let since = opts.since.unwrap_or("");
       let until = opts.until.unwrap_or("");
       let sql = format!(
-        "select s.i, m.kind, m.date, snippet(search, 2, '', '', '…', 24)
+        "select s.i, m.kind, m.date, m.imported, snippet(search, 2, '', '', '…', 24)
          from search s
          join msgs m on m.log = s.log and m.i = s.i
          where search match ?1 and s.log = ?2 and s.i < ?3
@@ -278,13 +305,15 @@ impl Memory {
             let id: u64 = r.get(0)?;
             let kind: String = r.get(1)?;
             let date: String = r.get(2)?;
-            let snip: String = r.get(3)?;
+            let imported: bool = r.get(3)?;
+            let snip: String = r.get(4)?;
             let when = local_time(&date);
             let stamp = when.get(..16).unwrap_or(&when);
+            let tag = if imported { " [imported]" } else { "" };
             let label = if stamp.is_empty() {
-              format!("{id}")
+              format!("{id}{tag}")
             } else {
-              format!("{id}|{stamp}")
+              format!("{id}|{stamp}{tag}")
             };
             Ok(Hit {
               label,
@@ -444,5 +473,89 @@ mod tests {
     };
     let (hits, _) = mem.search_log(CHAT, "luau", &opts);
     assert!(hits.is_empty());
+  }
+
+  #[test]
+  fn recent_sort_uses_event_time_not_insertion_id_and_tags_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mem = Memory::load(dir.path()).unwrap();
+    // Live 2026 message at id 0
+    mem
+      .push(vec![Msg {
+        date: Some("2026-06-15T10:00:00Z".into()),
+        ..Msg::new(Kind::User, "Kestrel API region is ams")
+      }])
+      .unwrap();
+    // Historical 2023 import appended AFTER id 0 (gets higher id 1)
+    mem.begin_import().unwrap();
+    mem
+      .stage_import(vec![crate::import::Msg {
+        kind: Kind::User,
+        text: "Kestrel API region is iad".into(),
+        date: "2023-05-10T09:00:00Z".into(),
+        more: false,
+      }])
+      .unwrap();
+    mem.finish_import(1).unwrap();
+
+    let opts = SearchOpts {
+      sort: Sort::Recent,
+      limit: 10,
+      ..SearchOpts::default()
+    };
+    let (hits, _) = mem.search_log(CHAT, "Kestrel region", &opts);
+    assert_eq!(hits.len(), 2);
+    // Live 2026 message MUST rank before older 2023 import despite lower message id.
+    assert!(hits[0].label.starts_with("0|"), "expected id 0 first: {hits:?}");
+    assert!(!hits[0].label.contains("[imported]"), "{hits:?}");
+    assert!(hits[1].label.starts_with("1|"), "expected id 1 second: {hits:?}");
+    assert!(hits[1].label.contains("[imported]"), "{hits:?}");
+  }
+
+  #[test]
+  fn search_excludes_retrieval_tool_calls_and_their_echoes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mem = Memory::load(dir.path()).unwrap();
+    mem
+      .push(vec![
+        Msg::new(Kind::User, "The secret passphrase is emerald-falcon."),
+        Msg::new(Kind::Tool, r#"search {"query":"emerald-falcon"}"#),
+        Msg::new(
+          Kind::Echo,
+          "0|2026-06-15 10:00|user: The secret passphrase is emerald-falcon.",
+        ),
+        Msg::new(Kind::Tool, r#"unfold {"id":0,"n":1}"#),
+        Msg::new(Kind::Echo, "0+0|user: The secret passphrase is emerald-falcon."),
+        Msg::new(Kind::Tool, r#"luau {"code":"print('emerald-falcon')"}"#),
+        Msg::new(Kind::Echo, "emerald-falcon"),
+      ])
+      .unwrap();
+
+    let opts = SearchOpts {
+      kind: KindFilter::All,
+      sort: Sort::Recent,
+      limit: 10,
+      ..SearchOpts::default()
+    };
+    let (hits, _) = mem.search_log(CHAT, "emerald-falcon", &opts);
+    let ids: Vec<&str> = hits.iter().map(|h| h.label.split('|').next().unwrap()).collect();
+    // Should include original user message (0) and real work tool+echo (5, 6),
+    // but NEVER the `search`/`unfold` calls (1, 3) or their echoes (2, 4).
+    assert!(ids.contains(&"0"), "{ids:?}");
+    assert!(ids.contains(&"5"), "{ids:?}");
+    assert!(ids.contains(&"6"), "{ids:?}");
+    assert!(!ids.contains(&"1"), "search tool leaked: {ids:?}");
+    assert!(!ids.contains(&"2"), "search echo leaked: {ids:?}");
+    assert!(!ids.contains(&"3"), "unfold tool leaked: {ids:?}");
+    assert!(!ids.contains(&"4"), "unfold echo leaked: {ids:?}");
+
+    // Explicit `KindFilter::Only(Kind::Echo)` still allows inspecting echoes when requested.
+    let echo_only = SearchOpts {
+      kind: KindFilter::Only(Kind::Echo),
+      limit: 10,
+      ..SearchOpts::default()
+    };
+    let (echo_hits, _) = mem.search_log(CHAT, "emerald-falcon", &echo_only);
+    assert_eq!(echo_hits.len(), 3);
   }
 }

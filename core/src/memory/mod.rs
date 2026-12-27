@@ -31,6 +31,7 @@ mod images;
 mod import;
 mod notes;
 mod pins;
+mod plan;
 mod purge;
 mod search;
 mod view;
@@ -38,6 +39,7 @@ mod view;
 pub use images::{IMAGES_ARE, image_add, image_for_model, image_kind, is_image, media_add, media_kind};
 pub use notes::{DISTILL_PROMPT, Distill, NOTE_BATCH, NOTES_BUDGET, Note};
 pub use pins::{PINS, head};
+pub use plan::{Budget, BudgetReport, ContextPlan, PINNED_HEAD, PlanInput, Segment, format_pinned, format_recent};
 pub use purge::{GRACE, erase, wipe};
 pub use search::{CompiledQuery, Hit, KindFilter, SearchOpts, Sort, compile_fts};
 
@@ -60,12 +62,7 @@ use std::path::{Path, PathBuf};
 pub const NODE: usize = 512;
 /// Concurrent compaction jobs per side (kept moderate to avoid provider 429s).
 pub const JOBS: usize = 10;
-/// Compactor sliding context budget for L0 leaves (enough to resolve pronouns
-/// like "it"/"that" without paying 2k input tokens per compaction; L1+ merges
-/// are self-contained and need no `<chat>` prefix).
-const SEEN: usize = 2_000;
 const BLOCK: usize = 4;
-const COMPACT_ALIGN: usize = 8;
 
 /// Sticky hot verbatim tail hysteresis bounds (bytes): turns keep recent
 /// messages whole without shifting `hot_from` until `HOT_HIGH`, then advance
@@ -190,11 +187,6 @@ impl Part {
     (a, a + self.n() - 1)
   }
 
-  /// The messages it waits on: a leaf its own, a merge all of its.
-  pub fn ctx(self) -> u64 {
-    if self.l == 0 { self.i } else { (self.i + 1) * self.n() }
-  }
-
   pub fn halves(self) -> Option<[Part; 2]> {
     (self.l > 0).then(|| [Part::new(self.l - 1, 2 * self.i), Part::new(self.l - 1, 2 * self.i + 1)])
   }
@@ -238,20 +230,31 @@ pub struct Root {
 }
 
 impl Root {
-  /// As models read it, tagged by its author: an imported chat's AI (its
-  /// say and calls) is "ai", not Acorn.
+  /// As models read it, tagged by its author and historical provenance:
+  /// imported messages carry `[imported YYYY-MM-DD]` so old archives never
+  /// masquerade as newer live turns.
   pub fn show(&self) -> String {
     let who = if self.imported && matches!(self.kind, Kind::Acorn | Kind::Tool) {
       "ai"
     } else {
       self.kind.as_str()
     };
+    let origin = if self.imported {
+      let day = self.date.get(..10).unwrap_or(&self.date);
+      if day.is_empty() {
+        " [imported]".to_string()
+      } else {
+        format!(" [imported {day}]")
+      }
+    } else {
+      String::new()
+    };
     let pics: String = self
       .images
       .iter()
       .map(|name| format!("\n[image docs/images/{name}]"))
       .collect();
-    format!("{who}: {}{pics}", self.text)
+    format!("{who}{origin}: {}{pics}", self.text)
   }
 
   /// Its date and time here, as "2026-10-26 14:03:05".
@@ -363,6 +366,46 @@ impl Side {
   }
 }
 
+/// Explicit lifecycle state for background compaction and note distillation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Compaction {
+  /// Both live chat and background import compactions run.
+  #[default]
+  Running,
+  /// Live chat compactions run; background import compactions are paused.
+  ImportsPaused,
+  /// Shutting down; no new compactions or distillations start.
+  Stopped,
+}
+
+impl Compaction {
+  pub fn is_stopped(self) -> bool {
+    matches!(self, Self::Stopped)
+  }
+
+  pub fn imports_paused(self) -> bool {
+    matches!(self, Self::ImportsPaused)
+  }
+
+  pub fn allows(self, side: Side) -> bool {
+    match self {
+      Self::Running => true,
+      Self::ImportsPaused => side == Side::Chat,
+      Self::Stopped => false,
+    }
+  }
+
+  pub fn set_imports_paused(&mut self, paused: bool) {
+    if !self.is_stopped() {
+      *self = if paused { Self::ImportsPaused } else { Self::Running };
+    }
+  }
+
+  pub fn stop(&mut self) {
+    *self = Self::Stopped;
+  }
+}
+
 /// The chat's memory.
 pub struct Memory {
   pub dir: PathBuf,
@@ -385,8 +428,7 @@ pub struct Memory {
   ready: [Vec<BTreeSet<u64>>; 2],
   pub busy: HashMap<u64, Side>,
   sides: HashMap<u64, Side>,
-  pub paused: bool,
-  pub done: bool,
+  pub compaction: Compaction,
   pub made: Vec<Part>,
   pub fitted: bool,
   pub age: u64,
@@ -416,16 +458,6 @@ impl Memory {
     db.execute_batch(SCHEMA)?;
     purge::tables(&db)?;
     notes::tables(&db)?;
-    for column in ["effort", "model"] {
-      let exists: bool = db.query_row(
-        "select exists (select 1 from pragma_table_info('agents') where name = ?)",
-        [column],
-        |r| r.get(0),
-      )?;
-      if !exists {
-        db.execute(&format!("alter table agents add column {column} text"), [])?;
-      }
-    }
     let saved = saved(&db);
     let mut mem = Memory {
       dir: dir.to_path_buf(),
@@ -447,8 +479,7 @@ impl Memory {
       ready: [Vec::new(), Vec::new()],
       busy: HashMap::new(),
       sides: HashMap::new(),
-      paused: false,
-      done: false,
+      compaction: Compaction::Running,
       made: Vec::new(),
       fitted: false,
       age: 0,
@@ -475,7 +506,6 @@ impl Memory {
       .execute("delete from msgs where log = '' and i >= ?", [mem.count])?;
     mem.hot_from = mem.hot_from.min(mem.count);
     mem.notes_cursor = mem.notes_cursor.min(mem.count);
-    mem.migrate_import()?;
     mem.migrate_fts()?;
     mem.view = mem.opened(mem.view.high, mem.count, saved.as_ref().map(|s| &s.view));
     // Queue only missing leaves on load; upper merges are demanded lazily by `fit`.
@@ -899,7 +929,7 @@ impl Memory {
   pub fn starts(&mut self) -> (Vec<Built>, Vec<Built>) {
     let (mut free, mut jobs) = (Vec::new(), Vec::new());
     for side in Side::ALL {
-      if side == Side::Import && self.paused {
+      if !self.compaction.allows(side) {
         continue;
       }
       let end = self.first(JOBS - 1, side);
@@ -909,12 +939,12 @@ impl Memory {
           queue
             .iter()
             .map(|&i| Part::new(l as u32, i))
-            .take_while(|p| p.ctx() <= end),
+            .take_while(|p| p.span().1 <= end),
         );
       }
-      next.sort_by(|a, b| a.ctx().cmp(&b.ctx()).then(b.l.cmp(&a.l)));
+      next.sort_by(|a, b| a.span().1.cmp(&b.span().1).then(b.l.cmp(&a.l)));
       for part in next {
-        if self.done || self.running(side) >= JOBS {
+        if !self.compaction.allows(side) || self.running(side) >= JOBS {
           break;
         }
         if self.busy.contains_key(&part.slot()) {

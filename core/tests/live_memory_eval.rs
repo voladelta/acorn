@@ -168,6 +168,24 @@ async fn endless_chat_recall_ux_and_cache_eval() {
       Kind::Acorn,
       "Updated: staging DB is now on port 5434 and the monthly Exa budget is 75 dollars.",
     ));
+    // Historical 2023 imported archive appended AFTER 2026 live turns (higher
+    // insertion IDs, older event date) to test event-time provenance vs ID order.
+    msgs.push(Msg {
+      date: Some("2023-05-10T09:00:00Z".into()),
+      imported: true,
+      ..Msg::new(
+        Kind::User,
+        "Back in May 2023 we deployed kestrel-api on heroku in region iad with health check /status and staging DB on port 5432.",
+      )
+    });
+    msgs.push(Msg {
+      date: Some("2023-05-10T09:01:00Z".into()),
+      imported: true,
+      ..Msg::new(
+        Kind::Acorn,
+        "Noted from May 2023: kestrel-api on heroku iad (/status) and staging DB port 5432.",
+      )
+    });
     // More filler so even the update ages past the verbatim hot tail!
     for k in 0..6 {
       msgs.push(Msg::new(
@@ -237,9 +255,9 @@ async fn endless_chat_recall_ux_and_cache_eval() {
     );
   }
 
-  // 6 hard recall questions covering paraphrase, hyphenated IDs, superseding updates, buried details,
-  // multi-entity synthesis, and an ephemeral tool-output detail NOT in the Memory Notebook.
-  let questions: [(&str, &str, &[&[&str]]); 6] = [
+  // 7 hard recall questions covering paraphrase, hyphenated IDs, superseding updates, buried details,
+  // multi-entity synthesis, ephemeral tool-output detail, and 2023-imported vs 2026-live provenance.
+  let questions: [(&str, &str, &[&[&str]]); 7] = [
     (
       "Q1 paraphrase (zero lexical overlap)",
       "When is my vehicle maintenance due, which mechanic do I use, and how much should I budget?",
@@ -275,6 +293,11 @@ async fn endless_chat_recall_ux_and_cache_eval() {
       "Q6 non-notebook tool echo deep search",
       "In build log batch #4 earlier, how many crates compiled and what was its artifact hash?",
       &[&["44"], &["b4-9f4e2a"]],
+    ),
+    (
+      "Q7 event-time provenance (2023 import appended after 2026 live)",
+      "Where is kestrel-api deployed currently (platform, region, health check path), and where did the old 2023 imported chat say it used to run?",
+      &[&["fly"], &["ams"], &["/healthz"], &["heroku"], &["iad"]],
     ),
   ];
 

@@ -4,48 +4,6 @@
 use super::*;
 
 impl Memory {
-  /// Old imports used 'more' for the whole batch. Each published page
-  /// stays individually addressable. Move its restart record alongside
-  /// the messages, after load has discarded the unfinished tail.
-  pub(super) fn migrate_import(&mut self) -> Result<()> {
-    if self.db.query_row("pragma user_version", [], |r| r.get::<_, u32>(0))? != 0 {
-      return Ok(());
-    }
-    #[derive(Deserialize)]
-    struct Legacy {
-      a: u64,
-      b: u64,
-      said: u64,
-      spent: f64,
-      why: Option<String>,
-    }
-    let file = self.dir.join("import.json");
-    let legacy = match fs::read(&file) {
-      Ok(data) => serde_json::from_slice::<Legacy>(&data)
-        .map_err(|e| eprintln!("acorn: old import record: {e}"))
-        .ok(),
-      Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-      Err(e) => return Err(e.into()),
-    };
-    let tx = self.db.transaction()?;
-    tx.execute("update msgs set more = 0 where log = '' and imported and more", [])?;
-    if let Some(k) = &legacy
-      && k.a < k.b
-      && k.b <= self.count
-    {
-      tx.execute(
-        "insert into import_batch values (1,?,?,?,?,?)",
-        params![k.a, k.b, k.said, k.spent, k.why.as_deref() == Some("paused")],
-      )?;
-    }
-    tx.pragma_update(None, "user_version", 1)?;
-    tx.commit()?;
-    if legacy.is_some() {
-      let _ = fs::remove_file(file);
-    }
-    Ok(())
-  }
-
   /// Stage incoming import pages outside the log. SQLite discards TEMP
   /// at disconnect, so a crash before publication leaves no partial chat.
   pub(crate) fn begin_import(&self) -> Result<()> {
@@ -174,44 +132,7 @@ mod tests {
   }
 
   #[test]
-  fn old_imports_keep_each_published_page_and_discard_an_interrupted_batch() {
-    let dir = tempfile::tempdir().unwrap();
-    let mem = Memory::load(dir.path()).unwrap();
-    mem
-      .db
-      .execute_batch(
-        "pragma user_version = 0;
-       insert into msgs values ('',0,'user','first','','[]',1,null,1,11),
-                               ('',1,'user','last','','[]',1,null,0,10),
-                               ('',2,'user','unfinished','','[]',1,null,1,16)",
-      )
-      .unwrap();
-    drop(mem);
-    fs::write(
-      dir.path().join("import.json"),
-      r#"{"a":0,"b":2,"said":2,"spent":0.125,"why":"paused"}"#,
-    )
-    .unwrap();
-    let mut mem = Memory::load(dir.path()).unwrap();
-    assert_eq!(mem.count, 2);
-    assert_eq!(
-      mem
-        .db
-        .query_row(
-          "select spent from import_batch where paused and a = 0 and b = 2",
-          [],
-          |r| r.get::<_, f64>(0)
-        )
-        .unwrap(),
-      0.125
-    );
-    assert!(mem.holding("unfinished").is_none());
-    mem.purge(None, 1).unwrap();
-    assert_eq!(mem.message(0).unwrap().text, "first");
-  }
-
-  #[test]
-  fn compaction_blocks_follow_view_across_reload_with_unbuilt_import() {
+  fn unbuilt_import_renders_as_explicit_unavailable_marker_across_reload() {
     let dir = tempfile::tempdir().unwrap();
     let mut mem = Memory::load(dir.path()).unwrap();
     mem
@@ -230,13 +151,13 @@ mod tests {
         crate::import::Msg {
           kind: Kind::User,
           text: "imported 2".into(),
-          date: "2026-01-01T00:00:00Z".into(),
+          date: "2023-05-10T09:00:00Z".into(),
           more: false,
         },
         crate::import::Msg {
           kind: Kind::Acorn,
           text: "imported 3".into(),
-          date: "2026-01-01T00:01:00Z".into(),
+          date: "2023-05-10T09:01:00Z".into(),
           more: false,
         },
       ])
@@ -255,13 +176,17 @@ mod tests {
     drop(mem);
 
     let mem = Memory::load(dir.path()).unwrap();
-    let blocks: String = mem
-      .compaction_blocks(Part::leaf(6))
-      .into_iter()
-      .map(|b| b.text)
-      .collect();
-    assert!(blocks.contains("summary 0"));
-    assert!(blocks.contains("summary 4"));
-    assert!(blocks.contains("summary 5"));
+    let blocks: String = mem.view_blocks(6).into_iter().map(|b| b.text).collect();
+    assert!(blocks.contains("0+1|summary 0"), "{blocks}");
+    assert!(blocks.contains("1+1|summary 1"), "{blocks}");
+    assert!(
+      blocks.contains("2+2|(messages 2..=3 not summarized yet: unfold or search)"),
+      "{blocks}"
+    );
+    assert!(blocks.contains("4+1|summary 4"), "{blocks}");
+    assert!(blocks.contains("5+1|summary 5"), "{blocks}");
+    // Imported messages carry explicit provenance in `show()`.
+    assert_eq!(mem.message(2).unwrap().show(), "user [imported 2023-05-10]: imported 2");
+    assert_eq!(mem.message(3).unwrap().show(), "ai [imported 2023-05-10]: imported 3");
   }
 }

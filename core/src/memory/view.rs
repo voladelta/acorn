@@ -1,8 +1,7 @@
 //! Views
 //! =====
 //! The chat's view fit lazily to its bytes by demanding and merging the most
-//! due pairs only when approaching `high`, block-aligned compactor context,
-//! and multi-level/windowed `unfold`.
+//! due pairs only when approaching `high`, and multi-level/windowed `unfold`.
 
 use super::*;
 use std::collections::BinaryHeap;
@@ -75,43 +74,6 @@ impl Memory {
       view.parts.push(Part::leaf(i));
       view.size += self.size(Part::leaf(i));
     }
-  }
-
-  /// Compact recent tail of the view before `part.ctx()` for L0 leaf
-  /// pronoun/reference resolution (capped at `SEEN` bytes). L1+ merges operate
-  /// on two already-contextualized summary lines and need no `<chat>` prefix.
-  pub fn compaction_blocks(&self, part: Part) -> Vec<crate::Block> {
-    if part.l > 0 {
-      return Vec::new();
-    }
-    let end = part.ctx().min(self.count);
-    let (whole_parts, boundary) = prefix(&self.view.parts, end);
-    let all: Vec<String> = whole_parts
-      .iter()
-      .filter(|p| self.built(**p))
-      .map(|&p| format!("{}\n", line(p, self.text(p))))
-      .chain(boundary.filter_map(|p| self.node(p).map(|text| format!("{}\n", line(p, &text)))))
-      .collect();
-    if all.is_empty() {
-      return Vec::new();
-    }
-    let mut bytes = 0usize;
-    let mut start = all.len();
-    for k in (0..all.len()).rev() {
-      if bytes + all[k].len() > SEEN && start < all.len() {
-        break;
-      }
-      bytes += all[k].len();
-      start = k;
-    }
-    if start > 0 {
-      let aligned = start.div_ceil(COMPACT_ALIGN) * COMPACT_ALIGN;
-      if aligned < all.len() {
-        start = aligned;
-      }
-    }
-    let slice = &all[start..];
-    vec![crate::Block::new(format!("<chat>\n{}</chat>\n", slice.concat()), false)]
   }
 
   /// Whether the view holds `part` or a node under it, or will.
@@ -201,28 +163,6 @@ impl Memory {
     }
   }
 
-  /// The view's lines built before message `end`, in blocks (the last cut
-  /// short), one marked: the last whole one, else the opening one.
-  pub fn blocks(&self, end: u64, parts: &[Part]) -> Vec<crate::Block> {
-    let (whole_parts, boundary) = prefix(parts, end);
-    let lines: Vec<String> = whole_parts
-      .iter()
-      .filter(|p| self.built(**p))
-      .map(|&p| format!("{}\n", line(p, self.text(p))))
-      .chain(boundary.filter_map(|p| self.node(p).map(|text| format!("{}\n", line(p, &text)))))
-      .collect();
-    let whole = lines.len() / BLOCK;
-    let mut blocks = vec![crate::Block::new("<chat>\n", whole == 0)];
-    for k in 0..whole {
-      blocks.push(crate::Block::new(
-        lines[k * BLOCK..(k + 1) * BLOCK].concat(),
-        k == whole - 1,
-      ));
-    }
-    blocks.push(crate::Block::new(lines[whole * BLOCK..].concat() + "</chat>\n", false));
-    blocks
-  }
-
   /// The view's last `n` lines, oldest first; a message not summarized
   /// yet as its kind and its text's first NODE bytes, so the latest show
   /// at once.
@@ -245,9 +185,10 @@ impl Memory {
       .collect()
   }
 
-  /// The chat's view before message `end`, as a call's blocks.
+  /// The chat's view before message `end`, as `<chat>` blocks with explicit
+  /// `[summary unavailable]` markers for any unbuilt range.
   pub fn view_blocks(&self, end: u64) -> Vec<crate::Block> {
-    self.blocks(end, &self.view.parts)
+    super::plan::render_history(&self.partition(end))
   }
 
   /// The node of the n messages from id, if in the chat.
@@ -336,22 +277,6 @@ impl Memory {
     self
       .message(id)
       .map_or_else(|| format!("No message {id}."), |root| root.when())
-  }
-
-  /// Where a page of the chat starts on initial attach: the sticky hot tail
-  /// cursor if initialized, else the last turn the view holds whole.
-  pub fn turn(&self) -> u64 {
-    if self.hot_from < self.count {
-      return self.hot_from;
-    }
-    let from = self.view.parts.iter().rposition(|p| p.l > 0).map_or(0, |k| k + 1);
-    let whole = &self.view.parts[from..];
-    let user = whole.iter().rev().find(|p| {
-      self
-        .message(p.i)
-        .is_some_and(|m| matches!(m.kind, Kind::User | Kind::Work))
-    });
-    user.or_else(|| whole.first()).map_or(self.count, |p| p.i)
   }
 
   /// Level l's nodes built, in order.
