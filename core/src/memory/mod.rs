@@ -104,7 +104,7 @@ const SCHEMA: &str = "pragma journal_mode = wal; pragma synchronous = normal; pr
 create table if not exists msgs (log text not null, i integer not null, kind text not null, text text not null, date text not null,
     images text not null, imported integer not null, line text, more integer not null, size integer not null, primary key (log, i)) without rowid;
 create table if not exists nodes (slot integer primary key, text text not null);
-create table if not exists agents (name text primary key, effort text, model text) without rowid;
+create table if not exists agents (name text primary key, effort text, model text, role text, instructions text, context text) without rowid;
 create table if not exists state (id integer primary key check (id = 1), json text not null);
 create table if not exists import_batch (id integer primary key check (id = 1), a integer not null, b integer not null,
     said integer not null, spent real not null, paused integer not null);
@@ -449,6 +449,17 @@ pub enum Wipe {
 // Memory
 // ======
 
+use crate::roles::ContextMode;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentMeta {
+  pub effort: Option<Effort>,
+  pub model: Model,
+  pub role: Option<String>,
+  pub instructions: String,
+  pub context: ContextMode,
+}
+
 impl Memory {
   pub fn load(dir: &Path) -> Result<Memory> {
     fs::create_dir_all(dir)?;
@@ -456,6 +467,15 @@ impl Memory {
     // only a wipe holds it up (no other process opens it): wait it out
     db.busy_timeout(std::time::Duration::from_secs(600))?;
     db.execute_batch(SCHEMA)?;
+    let columns = db
+      .prepare("pragma table_info(agents)")?
+      .query_map([], |r| r.get::<_, String>(1))?
+      .collect::<rusqlite::Result<Vec<_>>>()?;
+    for col in ["role", "instructions", "context"] {
+      if !columns.iter().any(|c| c == col) {
+        db.execute(&format!("alter table agents add column {col} text"), [])?;
+      }
+    }
     purge::tables(&db)?;
     notes::tables(&db)?;
     let saved = saved(&db);
@@ -1006,15 +1026,37 @@ impl Memory {
     names.unwrap_or_default()
   }
 
-  pub fn agent_new(&mut self, effort: Option<Effort>, model: Model) -> Result<String> {
+  pub fn agent_new(&mut self, preferred: Option<&str>, meta: &AgentMeta) -> Result<String> {
+    let preferred = preferred.or(meta.role.as_deref());
+    if let Some(base) = preferred {
+      anyhow::ensure!(crate::roles::valid_name(base), "Invalid freelancer name: {base}");
+    }
+    let mut suffix = 1;
     loop {
-      let name = names::random();
-      let effort = effort.map(Effort::as_str);
-      if self.db.execute(
-        "insert or ignore into agents (name, effort, model) values (?, ?, ?)",
-        params![name, effort, model.name()],
-      )? == 1
-      {
+      let name = match preferred {
+        Some(base) if suffix == 1 => base.into(),
+        Some(base) => format!("{base}-{suffix}"),
+        None => names::random(),
+      };
+      suffix += 1;
+      let context = match meta.context {
+        ContextMode::Brief => "brief",
+        ContextMode::Chat => "chat",
+      };
+      let inserted = self.db.execute(
+        "insert into agents (name, effort, model, role, instructions, context)
+         select ?1, ?2, ?3, ?4, ?5, ?6
+         where not exists (select 1 from agents where name = ?1 collate nocase)",
+        params![
+          name,
+          meta.effort.map(Effort::as_str),
+          meta.model.name(),
+          meta.role,
+          meta.instructions,
+          context
+        ],
+      )?;
+      if inserted == 1 {
         self.agents.insert(name.clone(), 0);
         return Ok(name);
       }
@@ -1029,18 +1071,51 @@ impl Memory {
     }
   }
 
-  pub fn agent_settings(&self, name: &str) -> (Option<Effort>, Model) {
-    let (effort, model): (Option<String>, Option<String>) = self
+  pub fn agent_settings(&self, name: &str) -> AgentMeta {
+    self
       .db
-      .query_row("select effort, model from agents where name = ?", [name], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-      })
-      .unwrap_or_default();
-    let model = model
-      .as_deref()
-      .and_then(Model::parse)
-      .unwrap_or_else(|| crate::config::get().llm_model.clone());
-    (effort.as_deref().and_then(Effort::parse), model)
+      .query_row(
+        "select effort,model,role,instructions,context from agents where name=?",
+        [name],
+        |r| {
+          Ok(AgentMeta {
+            effort: r.get::<_, Option<String>>(0)?.as_deref().and_then(Effort::parse),
+            model: r
+              .get::<_, Option<String>>(1)?
+              .as_deref()
+              .and_then(Model::parse)
+              .unwrap_or_else(|| config::get().llm_model.clone()),
+            role: r.get(2)?,
+            instructions: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            context: if r.get::<_, Option<String>>(4)?.as_deref() == Some("chat") {
+              ContextMode::Chat
+            } else {
+              ContextMode::Brief
+            },
+          })
+        },
+      )
+      .unwrap_or_default()
+  }
+
+  pub fn agent_unfold(&self, name: &str, id: u64, around: u64, at: usize) -> String {
+    if name.is_empty() || self.read(name, id).is_none() {
+      self.look("unfold", 0);
+      return format!("No message {id}.");
+    }
+    let around = around.min(10);
+    let rows: Vec<_> = (id.saturating_sub(around)..=id.saturating_add(around))
+      .filter_map(|i| self.read(name, i))
+      .collect();
+    self.look("unfold", rows.len());
+    crate::clip::page(&shown(&rows, usize::MAX), at)
+  }
+
+  pub fn agent_date(&self, name: &str, id: u64) -> String {
+    (!name.is_empty())
+      .then(|| self.read(name, id))
+      .flatten()
+      .map_or_else(|| format!("No message {id}."), |r| r.when())
   }
 
   /// A message to an agent's log: its length read once, then counted.
@@ -1333,7 +1408,7 @@ mod tests {
   fn an_agents_log_is_read_within_bounds() {
     let dir = tempfile::tempdir().unwrap();
     let mut mem = Memory::load(dir.path()).unwrap();
-    let name = mem.agent_new(None, super::Model::default()).unwrap();
+    let name = mem.agent_new(None, &super::AgentMeta::default()).unwrap();
     let push = |mem: &mut Memory, kind, size: usize| mem.agent_push(&name, kind, &"x".repeat(size)).unwrap();
     push(&mut mem, Kind::User, 3000); // its task
     push(&mut mem, Kind::Acorn, 100);

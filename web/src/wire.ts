@@ -58,13 +58,10 @@ export interface State {
   today: Spend | null;
 }
 
-export interface Assistant {
+export interface ChatInfo {
   id: string;
   name: string;
   about: string;
-  effort?: string;
-  model?: string;
-  archived?: boolean;
 }
 
 export type Event =
@@ -78,9 +75,7 @@ export type Event =
   | { State: State }
   | { Agent: { name: string; log: Entry[] | null } }
   | { Note: string }
-  | { Use: { id: number; spend: Spend } }
-  | { Assistant: Assistant }
-  | { Gone: string };
+  | { Use: { id: number; spend: Spend } };
 
 export type Command =
   | { Say: { text: string; images: string[] } }

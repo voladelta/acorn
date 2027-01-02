@@ -3,8 +3,7 @@
 //! What the user asked to be told, or done, later: a reminder, said as
 //! the assistant's own message when it comes due (no call made, so it is
 //! on time and costs nothing), or a task, a message "[Timer #id] what"
-//! that starts a turn then. Each fires in the chat that set it, an
-//! assistant's with the user; Telegram App's goes to the user's phone.
+//! that starts a turn then. All timers now fire in Acorn’s chat.
 //! One fires once, at a time or after a while, or again and again on a
 //! cron line read in this machine's time zone.
 //!
@@ -146,8 +145,7 @@ pub fn start() {
 
 /// A timer come due, in its chat.
 async fn fire(timer: Timer, late: i64) {
-  let chat = timer.chat.clone();
-  let Ok(Some(engine)) = tokio::task::spawn_blocking(move || hub::ready(&chat)).await else {
+  let Ok(Some(engine)) = tokio::task::spawn_blocking(hub::ready).await else {
     eprintln!("acorn: timer #{}: no chat {}", timer.id, timer.chat);
     return;
   };
@@ -214,7 +212,7 @@ pub fn tool(chat: &str, name: &str, input: &Value) -> Result<String, String> {
     }
     "list_timers" => {
       let book = BOOK.lock();
-      let mut mine: Vec<&Timer> = book.timers.iter().filter(|t| t.chat == chat).collect();
+      let mut mine: Vec<&Timer> = book.timers.iter().collect();
       mine.sort_by_key(|t| t.next);
       Ok(if mine.is_empty() {
         "No timers.".into()
@@ -227,7 +225,7 @@ pub fn tool(chat: &str, name: &str, input: &Value) -> Result<String, String> {
         return Err("Give id: the timer's number.".into());
       };
       let mut book = BOOK.lock();
-      let Some(k) = book.timers.iter().position(|t| t.id == id && t.chat == chat) else {
+      let Some(k) = book.timers.iter().position(|t| t.id == id) else {
         return Err(format!("No timer #{id} here; list_timers names them."));
       };
       let gone = book.timers.remove(k);

@@ -6,8 +6,8 @@
 // The main chat shows what its agent sees: the view's parts as blocks,
 // from the turn on each message whole and its thoughts, then what streams
 // or what the turn waits on. An agent's page is its log, kept live. A
-// thread opens with its caption. The only act that changes anything is a
-// message; the rest look. A model is never changed in place: each field
+// message changes the chat; other actions only change the view.
+// A model is never changed in place: each field
 // changed is new, so what draws from the rest is kept. What no page can
 // show any more is dropped (`prune`, `tidy`), so a window open for long
 // holds the chat shown, not all it ever showed.
@@ -36,13 +36,11 @@ export interface Fold {
   parts: Seg[] | null;
 }
 
-/** The chat as the window knows it. head: what it opens with (a thread's
- * caption); fold: the overview (null: not shown); nodes and whole: the
+/** The chat as the window knows it. fold: overview; nodes and whole: the
  * summaries and messages known; open: the blocks opened (true) or shut by
  * hand; minds: the thoughts after each message; pages: the agents' asked
  * for; page: the one shown (null: the chat). */
 export interface Model {
-  head: string | null;
   state: State | null;
   parts: Seg[];
   turn: number;
@@ -56,9 +54,8 @@ export interface Model {
   page: string | null;
 }
 
-export function empty(head: string | null = null): Model {
+export function empty(): Model {
   return {
-    head,
     state: null,
     parts: [],
     turn: Infinity,
@@ -301,8 +298,7 @@ export function body(m: Model): { key: string; rows: Row[] }[] {
     if (!m.fold.parts) return [cap, capItem('folding', FOLDING)];
     return [cap, ...m.fold.parts.map(([id, n]) => ({ key: key([id, n]), rows: partRows(m, id, n, Infinity, false) }))];
   }
-  const head = m.head === null ? [] : [capItem('cap', m.head)];
-  return [...head, ...m.parts.map(([id, n]) => ({ key: key([id, n]), rows: partRows(m, id, n, m.turn, true) }))];
+  return [...m.parts.map(([id, n]) => ({ key: key([id, n]), rows: partRows(m, id, n, m.turn, true) }))];
 }
 
 /** What streams on the page shown, and what the turn waits on. */

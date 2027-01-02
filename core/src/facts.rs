@@ -1,13 +1,4 @@
-//! Facts
-//! =====
-//! What the user asked an assistant to keep for good, beside the chats:
-//! facts.db in Acorn's dir, one for all assistants. A fact is a subject's
-//! predicate's value, for everyone or one assistant's (shadowing everyone's
-//! of the same subject and predicate). Indexed with Porter-stemmed FTS5 so
-//! facts beyond `BUDGET` remain searchable via `search(query, scope="facts")`.
-//! Injected AFTER `<chat>` (not in static `instructions`) so adding or editing
-//! a fact never busts the `<chat>` KV cache.
-
+//! Acorn facts. Read legacy private rows too; corrections replace either owner.
 use crate::config;
 use crate::memory::{HITS, Hit, compile_fts, flat};
 use anyhow::Result;
@@ -50,10 +41,9 @@ fn db() -> Result<MappedMutexGuard<'static, Connection>> {
   Ok(MutexGuard::map(db, |db| db.as_mut().expect("opened")))
 }
 
-/// A fact to keep: whose (`mine`: the assistant's alone), what, and where
+/// A fact to keep: what, and where
 /// it was said (the chat's id, its message).
 pub struct Fact {
-  pub mine: bool,
   pub subject: String,
   pub predicate: String,
   pub value: String,
@@ -74,16 +64,16 @@ pub fn remember(me: &str, fact: Fact) -> Result<String> {
   if subject.is_empty() || predicate.is_empty() || value.is_empty() {
     return Ok("A fact needs a subject, a predicate and a value.".into());
   }
-  let owner = if fact.mine { me } else { EVERYONE };
+  let owner = EVERYONE;
   let mut db = db()?;
   let tx = db.transaction()?;
-  let slot = params![owner, subject, predicate];
+  let slot = params![owner, me, subject, predicate];
   let mut replaced = Vec::new();
   if fact.many {
     let same: Option<i64> = tx
       .query_row(
-        "select id from facts where owner = ? and subject = ? and predicate = ? and value = ?",
-        params![owner, subject, predicate, value],
+        "select id from facts where owner in (?,?) and subject = ? and predicate = ? and value = ?",
+        params![owner, me, subject, predicate, value],
         |r| r.get(0),
       )
       .optional()?;
@@ -91,7 +81,7 @@ pub fn remember(me: &str, fact: Fact) -> Result<String> {
       return Ok(format!("Already kept, as #{id}."));
     }
   } else {
-    let mut q = tx.prepare("select id, value from facts where owner = ? and subject = ? and predicate = ?")?;
+    let mut q = tx.prepare("select id, value from facts where owner in (?,?) and subject = ? and predicate = ?")?;
     replaced = q
       .query_map(slot, |r| {
         Ok(format!("#{} {}", r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -99,7 +89,7 @@ pub fn remember(me: &str, fact: Fact) -> Result<String> {
       .collect::<rusqlite::Result<_>>()?;
     drop(q);
     tx.execute(
-      "delete from facts where owner = ? and subject = ? and predicate = ?",
+      "delete from facts where owner in (?,?) and subject = ? and predicate = ?",
       slot,
     )?;
   }
@@ -122,17 +112,12 @@ pub fn remember(me: &str, fact: Fact) -> Result<String> {
     let _ = db.execute("insert into facts_search (facts_search) values ('optimize')", []);
     crate::memory::erase(&db)?;
   }
-  let whose = if fact.mine {
-    "for you alone"
-  } else {
-    "for every assistant"
-  };
   let was = if replaced.is_empty() {
     String::new()
   } else {
     format!("; it replaces {}", replaced.join(", "))
   };
-  Ok(format!("Kept #{id} {subject} / {predicate}: {value}, {whose}{was}."))
+  Ok(format!("Kept #{id} {subject} / {predicate}: {value}{was}."))
 }
 
 /// Fact #id forgotten for good, if assistant `me` sees it.
@@ -262,7 +247,7 @@ pub fn prompt(me: &str) -> String {
     format!("({from} older facts are not shown; use search(query, scope=\"facts\") to find them.)\n")
   };
   format!(
-    "# Facts\n\nWhat the user asked you to keep (remember, forget), oldest first, as \"#id subject / predicate: value\"; \"(yours)\" marks a fact for you alone, not every assistant. A fact holds until the user changes it.\n\n{older}{}\n",
+    "# Facts\n\nWhat the user asked you to keep (remember, forget), oldest first, as \"#id subject / predicate: value\"; \"(yours)\" marks a fact for you alone, from the legacy chat. A fact holds until the user changes it.\n\n{older}{}\n",
     lines[from..].concat()
   )
 }

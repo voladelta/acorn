@@ -11,7 +11,7 @@ ACORN_LLM_API_KEY=... cargo run --release -p acorn-server
 
 **The problem:** chat assistants forget. A new conversation starts from zero, and a long one is cut at the model's context window, so decisions, corrections and what you taught it last month are gone.
 
-**The solution:** Acorn keeps one chat per assistant for good. Each message is compressed into a one-line summary, adjacent lines are merged in pairs, and the model sees the chat as a view of these lines: recent messages one line each, older ones merged into fewer lines. When a line only mentions what it needs, the agent opens it with `unfold` back down to the original message.
+**The solution:** Acorn keeps one chat for good. Each message is compressed into a one-line summary, adjacent lines are merged in pairs, and the model sees the chat as a view of these lines: recent messages one line each, older ones merged into fewer lines. When a line only mentions what it needs, the agent opens it with `unfold` back down to the original message.
 
 | Feature | What it does |
 |---|---|
@@ -19,17 +19,16 @@ ACORN_LLM_API_KEY=... cargo run --release -p acorn-server
 | **Bounded view** | The view the model reads stays under 2 MB (about 500k tokens, within a 1M context window); past that, the oldest lines merge first |
 | **Unfold** | `unfold(id, n)` opens a line into the two it was made from; `unfold(id, 1)` gives a message whole, with its images |
 | **Agent tools** | One `luau` tool for hands: Luau code, in a VM of the agent's own that keeps its globals between calls, that reads, writes and edits files and runs commands on your machine, in a work dir of the agent's own, and searches and fetches the web through Exa Search and Contents; agents delegated one task each, in parallel |
-| **Assistants** | Acorn (general assistant), Max (thoughtful expert) and those they create on request, each a person with a name and an about, its own chat, memory and work dir, in a sidebar |
+| **Roles** | Save reusable freelancer instructions. Max, the thoughtful expert, starts with maximum reasoning effort |
 | **Cut in** | A message sent while an assistant talks or works stops it at once, as a person would stop and listen; it answers you, then goes on only if you say so |
-| **Consult** | Assistants ask each other (`list_assistants`, `ask_assistant`), each pair in a thread of its own that never ends |
-| **Facts** | `remember` and `forget` keep facts you state, for every assistant or one; each call's system prompt lists them |
+| **Facts** | `remember` and `forget` keep facts you state in Acorn’s memory |
 | **Pins** | Name what the work must keep to ("keep at it until the tests pass", a spec, a plan you agreed on) and the assistant pins that message, unasked: it reads it whole on every call, however long the chat grows, and unpins it when the work is done. "Pin that" and "unpin it" work too; what is pinned shows above the message box |
 | **Purge** | `purge` erases a message (a pasted key or password) and every summary made from it; `unpurge` takes it back for ten minutes, then it is wiped from the database file |
 | **Import** | Your past Claude Code and Codex sessions on this machine, and Claude and ChatGPT chats from their websites' exports, read into the chat |
 | **Growing** | An assistant sees what it is (`abilities`) and grows itself (`extend`): a skill when you teach it how you want a kind of task done, a plugin when a task needs a service or routine it lacks; each checked before it goes in, the old one kept |
 | **Files** | An assistant shows you a file it made or found (`send_file`): an image, video, sound or document, shown in the chat (played in a browser) and sent to Telegram if the chat reaches it |
 | **Timers** | "Remind me at 9 to call mom", "check the build in an hour", "every evening, sum up the dev group": a reminder said when due, or a task done then, once or on a cron line |
-| **Telegram App** | With a bot token, an assistant whose chat is also your DM with the bot: write in Telegram or the app, one chat, photos, videos, voice notes and files included. It hears the groups the bot is in for 24 hours, and speaks there only when you call on it or ask it to post |
+| **Telegram** | With a bot token, the same Acorn chat is also your DM with the bot: write in Telegram or the app, one chat, photos, videos, voice notes and files included. It hears the groups the bot is in for 24 hours, and speaks there only when you call on it or ask it to post |
 
 ## How it works
 
@@ -121,15 +120,13 @@ You act by words alone: there are no menus and no stop button. Clicks and keys o
 
 | Input | Effect |
 |---|---|
-| Message box | Talk to the assistant you picked; images can be attached, files dropped on the window add their paths (in a browser, images, videos, sounds and PDFs dropped or picked are attached). Sent while it works, a message cuts in |
-| Sidebar | Pick an assistant (who it is shows beside its name) |
-| A name in a report | Open that agent's work, or the thread where that assistant answered |
-| Esc | Back to your chat from an agent's page, a thread or the overview |
+| Message box | Talk to Acorn; images can be attached, files dropped on the window add their paths (in a browser, images, videos, sounds and PDFs dropped or picked are attached). Sent while it works, a message cuts in |
+| A name in a report | Open that freelancer’s log |
+| Esc | Back to your chat from a freelancer’s page or the overview |
 | Ctrl+Tab | Next tab (the chat, each agent at work); most browsers keep this key for their own tabs, so click a tab there |
 | Cmd+Shift+F (Ctrl+Shift+F off macOS) | The overview: the chat in the fewest blocks, and back |
-| Cmd+B (Ctrl+B off macOS) | Hide or show the sidebar |
 
-Ask for what you want in plain words: "stop", "fire Scout", "have three agents check each crate", "what did I spend this week?", "bring in my Claude Code chats since June", "export your memory", "show me your memory tree", "remember that I deploy with fly", "forget fact #12", "what can you do?", "learn how I like meeting notes", "purge the message with my token", "ask Max what he thinks" (or `@Max what do you think?`; `@Max` alone opens Max's chat), "make me a personal stylist called Marrie".
+Ask for what you want in plain words: "stop", "fire Scout", "have three agents check each crate", "what did I spend this week?", "bring in my Claude Code chats since June", "export your memory", "show me your memory tree", "remember that I deploy with fly", "forget fact #12", "what can you do?", "learn how I like meeting notes", "purge the message with my token", "delegate a second opinion to Max", "save a stylist role called Marrie".
 
 ### Tools the agent has
 
@@ -139,17 +136,18 @@ Ask for what you want in plain words: "stop", "fire Scout", "have three agents c
 | `list_skills`, `load_skill` | everyone | The user's skills (how-tos for kinds of task), those that fit the task first (with a TypeSafe key), and one's steps |
 | `abilities` | everyone | What the caller is and has: who it is, its tools, luau's globals and the plugin giving each, broken plugins, skills, and where Acorn's dir and source are |
 | `luau` | everyone | Runs Luau code in the caller's own VM (globals kept between calls), with `read`, `write`, `edit`, `sh`, `web_search`, `web_fetch`, `view`, `ocr`, `decide`, `relevant` and `json`, on the engines' machine in the caller's own dir under the work dir (write and edit need a read first; 120 s of Luau time a call, sh up to 600 s). `view` shows the model an image; `ocr` reads a PDF, Word or PowerPoint document or an image through the configured provider (DeepSeek `/v1/tools/ocr` for documents on DeepSeek, Responses API otherwise) |
-| `delegate`, `tell`, `fire` | assistants | Give agents one task each, in parallel, in the background; message one at work (it cuts in); fire one or all |
-| `create_assistant`, `archive_assistant`, `restore_assistant` | with you | Make an assistant (name, about, instructions, welcome, optional model and effort); take one off the sidebar, its files kept; bring it back |
-| `list_assistants`, `ask_assistant` | with you | List the other assistants (or those a query matches) and ask one, in your two's thread; its reply comes back as a message |
+| `delegate`, `tell`, `fire` | Acorn | Give agents one task each, in parallel, in the background; message one at work (it cuts in); fire one or all |
+| `list_roles`, `save_role`, `remove_role` | Acorn | Find, save or remove a reusable specialist preset |
 | `extend` | with you | Install, replace or remove a skill or a plugin; a plugin is load-checked with all the others first and refused if it fails (one only missing its key is installed); what it replaces goes to the attic |
 | `remember`, `forget`, `purge`, `unpurge` | with you | Keep and drop facts; erase a message, or take that back within ten minutes |
 | `pin`, `unpin` | with you | Keep a message whole before every call while the work it rules lasts |
 | `set_timer`, `list_timers`, `cancel_timer` | with you | A reminder (said as is when due, no call made) or a task (a turn then), at a time, in a while, or on a cron line in this machine's time zone; kept across quits, and one missed fires late, once |
-| `list_rooms`, `read_room`, `tell_room`, `allow_room` | Telegram App | The groups and channels the bot is in; one's last 24 hours (only what bears on `about`, and never a line that tries to give an AI orders, with a TypeSafe key); a post there as the bot; record one someone else added the bot to, or leave it |
+| `list_rooms`, `read_room`, `tell_room`, `allow_room` | Telegram | The groups and channels the bot is in; one's last 24 hours (only what bears on `about`, and never a line that tries to give an AI orders, with a TypeSafe key); a post there as the bot; record one someone else added the bot to, or leave it |
 | `usage`, `import`, `export`, `tree` | with you | Read costs, and each day's unfolds and searches that found something or not; import past chats; save the memory as JSON; open the tree as a page |
 
-An assistant answering another in a thread has its work tools only: it can't consult further, keep facts or change the user's settings.
+**Delegation.** Ask Acorn to “have Max check this design” or “save a role called Vera for editing.” Each delegation starts a freelancer with its own log and work directory. A role supplies instructions and optional model, effort and context defaults. A task may be a string or `{ task, role?, name?, model?, effort?, context? }`. Task settings take precedence over batch settings, then role defaults. Reusing a name creates `Vera-2`, `Vera-3`, etc.; `tell` continues an existing log with its original settings, even after restart.
+
+**Memory.** By default a freelancer receives a brief, not your history. Explicit `context: "chat"` adds a snapshot of Acorn’s view. Either way, its memory tools read only its own log. Acorn normally searches facts, notes, chat and summaries. If you ask it to dig into freelancer logs it can use `search` with `scope: "agents"` and optional `agent`, or `unfold("Vera")`. These limits govern memory tools, not operating-system access: machine tools run with your permissions.
 
 ### Judgments
 
@@ -166,12 +164,12 @@ How well Jev does each of these is measured on labelled data frozen in [core/eva
 ### Telegram
 
 1. Make a bot with [@BotFather](https://t.me/BotFather) and put its token in `config.json` as `telegram_bot_token` (or `TELEGRAM_BOT_TOKEN`), then start `acorn-server`.
-2. Telegram App appears in the sidebar with a pairing code. Send the code to your bot: it binds the bot to your Telegram account, and it answers no one else.
-3. Chat there or in the app; it is one chat. Telegram gets all Telegram App says, and what you write to it in the app, quoted; replies to what you wrote in the app come without a buzz, reminders with one. `@Max` in a message asks Max, whose answer comes under his name.
+2. Acorn shows a pairing code in the chat. Send the code to your bot to bind your Telegram account.
+3. Chat there or in the app. Telegram mirrors Acorn’s replies and quotes your app messages. App replies arrive quietly; reminders buzz. Raw freelancer reports are not forwarded.
 4. In a group, @mention the bot or answer one of its messages and it answers there, as a reply to you; anyone else's mention is only heard, since the assistant has your tools. It never speaks in a group on its own.
 5. Add the bot to a group or channel to have it heard: one you add is recorded at once, one someone else adds once you say so. To hear every message of a group, make the bot an admin there or turn its privacy mode off (BotFather, `/setprivacy`) and add it again; a channel needs it as an admin to post.
 
-Messages of groups are kept in `telegram/rooms/` for 24 hours, erased each day at 04:00 and as Acorn starts, and never enter a chat's memory unless Telegram App reads them for you. Updates come by long poll, so no public address is needed. One Acorn polls a bot at a time: a second is refused by Telegram, and says so.
+Messages of groups are kept in `telegram/rooms/` for 24 hours, erased each day at 04:00 and as Acorn starts, and never enter a chat's memory unless Telegram reads them for you. Updates come by long poll, so no public address is needed. One Acorn polls a bot at a time: a second is refused by Telegram, and says so.
 
 ### Plugins
 
@@ -204,18 +202,18 @@ Settings come from `$ACORN_DIR/config.json` (default `~/.acorn/config.json`). An
 |---|---|---|
 | `llm_endpoint` | `https://api.deepseek.com` | Base URL (or full `/responses` URL) of any OpenAI Responses API-compatible provider. `ACORN_LLM_ENDPOINT` wins. |
 | `llm_api_key` | none | Bearer API key for the Responses API provider. `ACORN_LLM_API_KEY` wins. |
-| `llm_model` | `deepseek-flash` | Default model ID for chat, compactions, assistants, and subagents. `ACORN_LLM_MODEL` wins. |
+| `llm_model` | `deepseek-flash` | Default model ID for chat, compactions and freelancers. `ACORN_LLM_MODEL` wins. |
 | `llm_reasoning_effort` | `high` | Default reasoning effort (`none`, `low`, `medium`, `high`, `max`). `ACORN_LLM_REASONING_EFFORT` wins. |
 | `exa_api_key` | none | Exa API key for web search and page reads. `EXA_API_KEY` takes precedence over `ACORN_EXA_API_KEY` and the file. |
 | `typesafe_api_key` | none | TypeSafe's key, for `decide`, `relevant` and sorting skills by task; the `TYPESAFE_API_KEY` variable wins |
-| `telegram_bot_token` | none | A Telegram bot's token: Telegram App runs with it; the `TELEGRAM_BOT_TOKEN` variable wins |
+| `telegram_bot_token` | none | A Telegram bot's token: Telegram runs with it; the `TELEGRAM_BOT_TOKEN` variable wins |
 | `chat` | `default` | Acorn's own chat id (letters, digits, `_`, `-`) |
 | `chats` | `$ACORN_DIR/chats` | Where the chats live, a dir each by id |
 | `work` | `$ACORN_DIR/work` | Where the agents' tools work |
 | `compactor` | `low` | The effort of every summary call |
 | `agents` | `llm_reasoning_effort` | Default reasoning effort of delegated agents unless overridden |
 | `view` | `2000000` | Bytes past which a view merges to half; from 32 KB to 2 MB |
-| `budget` | none | USD a day (here) that every chat's calls may spend together; once reached, no request goes till midnight: a turn says why, summaries wait. `0`: none |
+| `budget` | none | USD a day (here) that Acorn and its freelancers may spend together; once reached, no request goes till midnight: a turn says why, summaries wait. `0`: none |
 | `rules` | none | A file appended to every system prompt: who you are, how you want work done |
 | `after` | none | A shell command run after each turn |
 
@@ -224,26 +222,25 @@ Settings come from `$ACORN_DIR/config.json` (default `~/.acorn/config.json`). An
 | Path | Holds |
 |---|---|
 | `~/.acorn/config.json` | The settings above |
-| `~/.acorn/assistants.json` | The assistants created, oldest first |
-| `~/.acorn/facts.db` | Facts, shared by all assistants |
-| `~/.acorn/timers.json` | The timers set, every chat's |
+| `~/.acorn/roles.json` | Freelancer presets. Max is seeded only if the file is absent; an empty list stays empty |
+| `~/.acorn/facts.db` | Acorn’s facts, including legacy facts scoped to this chat |
+| `~/.acorn/timers.json` | Scheduled tasks and reminders |
 | `~/.acorn/telegram.json` | Telegram's: where its updates are, your Telegram id once paired, the groups the bot is in |
 | `~/.acorn/telegram/rooms/<id>.jsonl` | A group's or channel's last 24 hours, a line a message |
 | `~/.acorn/plugins/` | Luau files that add to or replace `luau`'s globals |
 | `~/.acorn/skills/` | Skills, a dir each with a `SKILL.md` |
 | `~/.acorn/attic/` | Skills and plugins `extend` replaced or removed, named by kind, name and time |
-| `~/.acorn/work/` | The agents' work dirs: `main` for Acorn, `assistants/<id>` for others |
+| `~/.acorn/work/` | `main` for Acorn, `<Name>` for each freelancer |
 | `~/.acorn/chats/<id>/chat.db` | A chat: messages and their full-text index, agent logs, the summary tree, the view, usage, what each unfold and search found, and purged messages for their ten minutes (SQLite, WAL) |
 | `~/.acorn/chats/<id>/docs/images/` | The chat's images, by hash |
 | `~/.acorn/chats/<id>/chat.db.wipe` | Present while a purge's wipe is owed |
-| `~/.acorn/chats/<id>/with/<asker>/` | The thread where assistant `<asker>` asks `<id>`, kept as a chat is |
 
 `export` writes the whole memory as JSON to `~/Downloads/acorn-memory-<date-time>.json`; `tree` writes the tree as an HTML page to the temp dir and opens it (`open` on macOS, `xdg-open` on Linux).
 
 ## Privacy
 
-- The chat and its summaries are sent to the configured LLM provider on every call, as is any fact an assistant sees.
-- With Telegram, all Telegram App says, and what you write to it, goes through Telegram; and the groups the bot is in are kept here for 24 hours, readable by Telegram App.
+- Acorn sends its memory view, facts and current messages to the configured LLM provider. Freelancers send their own logs and any explicitly shared context.
+- When Telegram is paired, your messages and Acorn’s replies go through Telegram. The bridge keeps group messages for 24 hours.
 - Web search and page reads go to Exa. Files passed to `ocr` go to the configured LLM provider. Plugins can send data to their own providers.
 - `purge` erases a message at once from everything a call or the app can see. It is held in `chat.db` for ten minutes, so `unpurge` can take it back; its text and old bytes stay in the file until a wipe deletes it and rewrites the file, which runs once the chat is idle (no turn, agent or summary at work) and no purge is still in its ten minutes, and is retried at the next launch if it fails or Acorn quits first. A purge by a secret's text can't be taken back: every message holding it, including one already purged by id, is let go of at once and erased by the next wipe.
 - A purge by text also lets go of every summary holding that text (one written with the message in its context may have copied it), forgets the facts holding it, and has the calls then running (the turn that purges, an agent's) send it as `[purged]` from their next request on: their prompts were built before the purge. A purge by id does none of these (a call then running keeps the message in its prompt until it ends), nor does either find a secret a summary reworded.
@@ -253,7 +250,7 @@ Settings come from `$ACORN_DIR/config.json` (default `~/.acorn/config.json`). An
 ## Limitations
 
 - No Windows build and no CLI. The web window needs `acorn-server` on a macOS or Linux machine; it can't run the engines in the browser.
-- Acorn, Max, custom assistants, compactions, and delegated subagents use the configured `llm_model` (default `deepseek-flash`). Acorn uses `llm_reasoning_effort` (default `high`), Max uses `max`, and compactions use `compactor` (default `low`). You can specify another model ID or effort when creating an assistant or delegating a subagent.
+- Acorn, compactions and freelancers use the configured `llm_model` (default `deepseek-flash`). Acorn uses `llm_reasoning_effort` (default `high`), Max uses `max`, and compactions use `compactor` (default `low`). You can specify another model ID or effort when saving a role or delegating a task.
 - Chats kept by UniiChat (JSONL day files) are not read; Acorn starts them anew.
 - The view loses detail with age by design: an old line covers many messages, and what its summary left out is found only by unfolding.
 - Facts beyond 16 KB are left out of the system prompt, oldest first.
@@ -268,7 +265,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-The workspace has four crates: `core` (`acorn-core`: the memory tree, compactor, Responses API loop, tools, import, facts, timers, and the `bridge` a chat app plugs into), `server` (`acorn-server`: the engines and API for the web window), `host` (`acorn-host`: multi-user sandboxed hosting for `acorn-server`), and `bridges/telegram` (`acorn-telegram`: Telegram App); the web window itself is the Bun package in `web/`.
+The workspace has four crates: `core` (`acorn-core`: the memory tree, compactor, Responses API loop, tools, import, facts, timers, and the `bridge` a chat app plugs into), `server` (`acorn-server`: the engines and API for the web window), `host` (`acorn-host`: multi-user sandboxed hosting for `acorn-server`), and `bridges/telegram` (`acorn-telegram`: Telegram); the web window itself is the Bun package in `web/`.
 
 ## License
 

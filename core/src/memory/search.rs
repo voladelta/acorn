@@ -338,7 +338,7 @@ impl Memory {
   }
 
   /// Search across all subagent logs (`log != ''`).
-  pub fn search_agents(&self, query: &str, limit: usize) -> Vec<Hit> {
+  pub fn search_agents(&self, query: &str, limit: usize, agent: Option<&str>) -> Vec<Hit> {
     let Some(compiled) = compile_fts(query) else {
       return Vec::new();
     };
@@ -347,14 +347,14 @@ impl Memory {
       let sql = "select s.log, s.i, m.kind, snippet(search, 2, '', '', '…', 20)
                  from search s
                  join msgs m on m.log = s.log and m.i = s.i
-                 where search match ?1 and s.log <> ''
+                 where search match ?1 and s.log <> '' and (?3 is null or s.log = ?3 collate nocase)
                  order by bm25(search), s.i desc
                  limit ?2";
       self
         .db
         .prepare_cached(sql)
         .and_then(|mut q| {
-          q.query_map(params![fts, limit], |r| {
+          q.query_map(params![fts, limit, agent], |r| {
             let log: String = r.get(0)?;
             let id: u64 = r.get(1)?;
             let kind: String = r.get(2)?;

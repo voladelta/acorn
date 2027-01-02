@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parse, reportRead } from './call.ts';
-import { act, body, empty, hear, type Model, resync } from './model.ts';
-import { flat, linkNames, mentionAlone, mentionAt, mentionDone, namesFor, output, tokensShow, usdShow } from './text.ts';
+import { act, body, empty, hear, type Model, resync, tabs } from './model.ts';
+import { flat, linkNames, output, tokensShow, usdShow } from './text.ts';
 import type { Entry, Kind } from './wire.ts';
 
 const entry = (kind: Kind, text: string): Entry => ({ kind, text, date: '2026-10-26T10:00:00.000Z', images: [], spend: null });
@@ -24,6 +24,10 @@ test('calls read as their tools', () => {
   c = parse('luau {"description":"Count rows","code":"print(#rows)"}');
   assert.deepEqual([c.head, c.blocks[0].x], ['Count rows', 'print(#rows)']);
   assert.equal(parse('no call').name, '');
+  const work = parse('delegate {"tasks":["first",{"task":"second","role":"Max"}]}');
+  assert.equal(work.blocks[0].x, 'first');
+  assert.match(work.blocks[1].x, /second/);
+  assert.match(work.blocks[1].x, /Max/);
   assert.deepEqual(reportRead('[RedAnt]\ndone\n\nFull chat: unfold("RedAnt")'), ['RedAnt', 'done']);
 });
 
@@ -43,18 +47,11 @@ test('results read as files', () => {
   assert.equal(usdShow(0.0031), '$0.0031');
 });
 
-test('an @ word names an assistant', () => {
-  const names = ['Acorn', 'Max', 'Marrie'];
-  assert.deepEqual(mentionAt('ask @Ma', 7), [4, 'Ma']);
-  assert.equal(mentionAt('ask @Ma now', 11), null);
-  assert.equal(mentionAt('mail a@b', 8), null);
-  assert.deepEqual(mentionAt('é @', 3), [2, '']);
-  assert.deepEqual(namesFor('ma', names), ['Max', 'Marrie']);
-  assert.deepEqual(namesFor('rr', names), ['Marrie']);
-  assert.deepEqual(mentionDone('ask @ma', 4, 7, 'Max'), ['ask @Max ', 9]);
-  assert.deepEqual(mentionDone('ask @ma why', 4, 7, 'Max'), ['ask @Max why', 9]);
-  assert.equal(mentionAlone(' @max ', names), 'Max');
-  assert.equal(mentionAlone('@Max why', names), null);
+test('twenty freelancers have distinct tabs beside Acorn', () => {
+  const names = Array.from({ length: 20 }, (_, i) => `Warren-${i + 1}`);
+  const m = hear(empty(), { State: { busy: true, wait: 'None', agents: names, pins: [], importing: null, today: null } }).m;
+  assert.deepEqual(tabs(m), [null, ...names]);
+  assert.equal(act(m, { t: 'goto', name: names[19] }).m.page, names[19]);
 });
 
 test('the chat shows blocks, then the turn whole', () => {

@@ -1,10 +1,6 @@
 //! Chat
 //! ====
-//! The agent: one chat that never ends (`memory`), an assistant's with
-//! the user, or its thread with another assistant who asked it something
-//! (`hub`), and the app that shows it, by `wire`'s commands and events.
-//! A thread is a chat like any: the asker is its user, and each reply
-//! goes back to the asker's chat as a message "[Name]".
+//! Acorn and the user share one persistent chat across channels.
 //!
 //! One turn at a time. A message is logged as it arrives; the running call
 //! takes it if it goes whole beside its view (the user's cutting in on its
@@ -24,8 +20,8 @@ mod usage;
 mod view;
 
 use crate::ai::{self, Handle, Used};
-use crate::assistant::Assistant;
 use crate::compactor;
+use crate::config;
 use crate::import;
 use crate::memory::{self, Memory, Msg, Part, Wipe, Work};
 use crate::wire::{Command, Event, Live, Seg};
@@ -57,9 +53,9 @@ Three ways to start:
 
 - **Hand me a job.** Read a messy PDF, check three folders side by side, or split a big task across helpers you can steer mid-run.
 - **Tell me what's true — or wipe it.** Facts stay for good (\"Mom's birthday is May 3\"), pins stay front and center, and \"purge\" erases a pasted secret everywhere.
-- **Grow me to fit.** Put a task on a schedule (\"Every Monday at 8...\"), ask me to add a new specialist to your sidebar, or teach me a new skill or tool on the spot.
+- **Grow me to fit.** Put a task on a schedule (\"Every Monday at 8...\"), save a role for future freelancers, or teach me a new skill or tool on the spot.
 
-Need a second opinion? Open Max in the sidebar, or tag `@Max` right here. For shortcuts and a few hidden tricks, open **Field guide** up top.
+Need a second opinion? Ask me to delegate to Max, a thoughtful expert. For shortcuts and a few hidden tricks, open **Field guide** up top.
 
 Day one. What's on your mind?";
 
@@ -126,15 +122,10 @@ pub(super) enum Phase {
 /// the parts the app was told of; shown: the last view's parts;
 /// compactions: the summaries' calls;
 /// found: the sessions a look found to import, and the import the turn
-/// asked for (`then`), begun as it ends; reply: what a thread's turn
-/// answers its asker.
+/// asked for (`then`), begun as it ends.
 pub struct Chat {
   this: Weak<Engine>,
   pub id: String,
-  /// Whose chat it is: its effort, its prompt, its work dir.
-  pub me: Assistant,
-  /// In a thread, who asks: its user.
-  pub with: Option<Assistant>,
   spend: Spend,
   pub mem: Memory,
   agents: std::collections::BTreeMap<String, Agent>,
@@ -155,7 +146,6 @@ pub struct Chat {
   compactions: Vec<(Handle, Part, Served)>,
   found: Vec<import::Session>,
   then: Option<import::Want>,
-  reply: Option<String>,
   /// When a wipe waiting on a held purge is woken (ms).
   wake: Option<i64>,
   /// Secrets purged by their text, in the order purged (one purged again
@@ -214,13 +204,7 @@ fn veil(secrets: &[String], tail: &mut String, text: &str) -> String {
 
 impl Engine {
   /// A chat opened (`hub`), its events to `events`.
-  fn start(
-    dir: &std::path::Path,
-    id: String,
-    me: Assistant,
-    with: Option<Assistant>,
-    events: hub::Heard,
-  ) -> Result<Arc<Engine>> {
+  fn start(dir: &std::path::Path, id: String, welcome: bool, events: hub::Heard) -> Result<Arc<Engine>> {
     let mem = Memory::load(dir)?;
     usage::tables(&mem.db)?;
     let work = mem.work.clone();
@@ -229,8 +213,6 @@ impl Engine {
       chat: Mutex::new(Chat {
         this: this.clone(),
         id,
-        me,
-        with,
         spend: Spend::default(),
         mem,
         agents: Default::default(),
@@ -249,7 +231,6 @@ impl Engine {
         compactions: Vec::new(),
         found: Vec::new(),
         then: None,
-        reply: None,
         wake: None,
         secrets: Vec::new(),
       }),
@@ -260,11 +241,11 @@ impl Engine {
     });
     {
       let mut chat = engine.lock();
-      if chat.mem.count == 0 && chat.with.is_none() {
-        let (hello, line) = chat.me.hello();
+      if chat.mem.count == 0 && welcome {
+        let line = "unii: hello: Acorn, General assistant".to_owned();
         let hello = Msg {
           line: Some(line),
-          ..Msg::new(Kind::Acorn, &hello)
+          ..Msg::new(Kind::Acorn, HELLO)
         };
         chat.mem.push(vec![hello])?;
       }
@@ -286,7 +267,7 @@ impl Engine {
   }
 
   fn tell(&self, ev: Event) {
-    hub::tapped(&self.id, &ev);
+    hub::tapped(&ev);
     let _ = self.events.send((self.id.clone(), ev));
   }
 
@@ -406,15 +387,22 @@ impl Chat {
   }
 
   /// What every call of the chat starts with: its 100% static system prompt
-  /// (Acorn's prompt + assistant personality + thread asker + user rules) and
+  /// (Acorn's prompt + bridge instructions + user rules) and
   /// assistant model/effort. Facts, Memory Notebook, and pins are injected
   /// after `<chat>` so editing them never busts the static prefix cache.
   pub fn share(&self) -> ai::Ask {
-    let asks = self.with.as_ref().map_or_default(super::assistant::Assistant::asking);
-    let head = crate::tools::master(&self.me.work(), self.with.is_some()) + &self.me.personality() + &asks;
+    let cfg = config::get();
+    let mut head = crate::tools::master(&cfg.work);
+    for bridge in crate::bridge::all() {
+      let prompt = bridge.prompt();
+      if !prompt.trim().is_empty() {
+        head.push_str("\n\n");
+        head.push_str(&prompt);
+      }
+    }
     ai::Ask {
-      model: self.me.model.clone(),
-      effort: self.me.effort,
+      model: cfg.llm_model.clone(),
+      effort: cfg.llm_reasoning_effort,
       system: crate::tools::system(&head),
       blocks: Vec::new(),
       imgs: Vec::new(),
@@ -513,7 +501,7 @@ impl Chat {
       Ok(n) => n,
       Err(err) => return format!("The purge failed: {err}"),
     };
-    let facts = match crate::facts::purge(&self.me.id, text) {
+    let facts = match crate::facts::purge(&self.id, text) {
       Ok(n) => n,
       Err(err) => return format!("The purge failed: {err}"),
     };
@@ -693,9 +681,8 @@ mod tests {
   use super::veil;
 
   pub(super) fn open(dir: &std::path::Path) -> std::sync::Arc<super::Engine> {
-    let me = super::Assistant::max();
     let (events, _) = tokio::sync::mpsc::unbounded_channel();
-    super::Engine::start(dir, "test".into(), me.clone(), Some(me), events).unwrap()
+    super::Engine::start(dir, "test".into(), false, events).unwrap()
   }
 
   /// A stream's pieces as shown, and what is still kept back.

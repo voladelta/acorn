@@ -1,6 +1,6 @@
 //! Rooms
 //! =====
-//! The groups and channels the bot is in, as Telegram App hears them: each
+//! The groups and channels the bot is in, as Acorn hears them: each
 //! allowed one's messages kept a line each in
 //! $ACORN_DIR/telegram/rooms/<chat id>.jsonl, those older than 24 hours
 //! erased once a day (at 04:00 here, and as Acorn starts), never in any
@@ -369,7 +369,7 @@ async fn tell_room(tg: &Tg, id: i64, room: &Room, input: &Value, now: i64) -> Ou
       let line = Line {
         t: now,
         id: 0,
-        from: "Telegram App (the bot)".into(),
+        from: "Acorn (the bot)".into(),
         text: clip::head(text, TEXT).to_string(),
         re: None,
       };

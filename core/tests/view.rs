@@ -3,7 +3,7 @@
 //! them since (web/src/model.ts `prune`).
 
 use acorn_core::Kind;
-use acorn_core::assistant;
+
 use acorn_core::chat::hub;
 use acorn_core::memory::{Msg, Part};
 use acorn_core::wire::{Command, Event};
@@ -19,7 +19,7 @@ async fn what_is_asked_for_again_is_told_again() {
   }
   let (tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
   assert!(hub::listen(tx));
-  let engine = hub::chat(&assistant::all()[0]).unwrap();
+  let engine = hub::ready().unwrap();
 
   // the messages and summaries each command tells
   let mut told = |cmd: Command| {

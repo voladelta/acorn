@@ -1,16 +1,15 @@
 //! Acorn's engine
 //! ==============
-//! One chat that never ends per assistant (`chat`, `assistant`), kept forever in a memory tree
+//! One chat that never ends (`chat`, `roles`), kept forever in a memory tree
 //! (`memory`, built in the background by `compactor`), answered by an
 //! agent on a Responses API model (`ai`) with tools on this machine (`tools`, `machine`). The app (the `acorn` crate) only shows it: it sends
 //! `Command`s and hears `Event`s (`wire`).
 //!
 //! A chat is kept in its chat.db (`memory`); what the user asked to keep
-//! for good, facts every assistant (or one) sees, in facts.db (`facts`).
+//! for good, Acorn's facts, in facts.db (`facts`).
 
 #[cfg(feature = "engine")]
 pub mod ai;
-pub mod assistant;
 #[cfg(feature = "engine")]
 pub mod bridge;
 #[cfg(feature = "engine")]
@@ -48,6 +47,8 @@ pub mod ocr;
 pub mod plugins;
 #[cfg(feature = "engine")]
 pub mod price;
+#[cfg(feature = "engine")]
+pub mod roles;
 #[cfg(feature = "engine")]
 pub mod skills;
 #[cfg(feature = "engine")]

@@ -324,18 +324,14 @@ fn the_dm_gets_what_the_assistant_says_and_buzzes_only_for_telegram() {
     spend: None,
     via: via.map(str::to_string),
   };
-  let max = |n: &str| n == "Max";
   let mut route = Route::default();
-  let mut see = |e: Entry| mirrored(&e, &mut route, max);
+  let mut see = |e: Entry| mirrored(&e, &mut route);
   let dm = |t: &str, quiet| Some((t.to_string(), quiet, To::Dm));
   assert_eq!(see(entry(Kind::User, "hi", Some(VIA))), None);
   assert_eq!(see(entry(Kind::Acorn, "Hello!", None)), dm("Hello!", false));
   assert_eq!(see(entry(Kind::Tool, "luau(...)", None)), None);
   assert_eq!(see(entry(Kind::Echo, "ok", None)), None);
-  assert_eq!(
-    see(entry(Kind::Work, "[Max]\nIt holds.", None)),
-    dm("**Max:**\nIt holds.", false)
-  );
+  assert_eq!(see(entry(Kind::Work, "[Max]\nIt holds.", None)), None);
   assert_eq!(
     see(entry(
       Kind::Work,
@@ -690,13 +686,10 @@ fn a_reply_of_files_alone_reaches_the_dm() {
     spend: None,
     via: None,
   };
-  assert_eq!(
-    mirrored(&entry, &mut route, |_| false),
-    Some((String::new(), false, To::Dm))
-  );
+  assert_eq!(mirrored(&entry, &mut route), Some((String::new(), false, To::Dm)));
   let bare = Entry {
     images: vec![],
     ..entry
   };
-  assert_eq!(mirrored(&bare, &mut route, |_| false), None);
+  assert_eq!(mirrored(&bare, &mut route), None);
 }

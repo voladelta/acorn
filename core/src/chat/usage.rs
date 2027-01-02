@@ -5,7 +5,7 @@
 //! and today's total told. A turn ending puts
 //! its sum on its last message. What unfolds and searches found (`looks`,
 //! the memory's) is told beside, a day a line. Past the config's `budget`, today's spend
-//! of every chat together, archived ones too, no request goes (`ai::agent`).
+//! of Acorn and its freelancers, no request goes (`ai::agent`).
 
 use super::{Chat, hub};
 use crate::ai::Used;
@@ -23,7 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static DAY: RwLock<Option<(i64, AtomicU64)>> = RwLock::new(None);
 
 fn read_chats(mut read: impl FnMut(&Connection) -> rusqlite::Result<()>) -> anyhow::Result<()> {
-  for path in hub::databases()? {
+  let path = hub::database();
+  if path.try_exists()? {
     Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
       .and_then(|db| read(&db))
       .with_context(|| format!("reading usage in {}", path.display()))?;
@@ -303,9 +304,9 @@ fn usage(db: &Connection, from: i64) -> rusqlite::Result<Vec<Usage>> {
 #[cfg(test)]
 mod tests {
   #[tokio::test]
-  async fn archived_chats_still_count() {
+  async fn usage_survives_restart() {
     use super::*;
-    use crate::{assistant::Assistant, effort::Effort};
+    use crate::effort::Effort;
     use serde_json::json;
 
     const PHASE: &str = "ACORN_TEST_ARCHIVED_SPEND";
@@ -313,11 +314,7 @@ mod tests {
       let dir = tempfile::tempdir().unwrap();
       for phase in ["archive", "restart"] {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-          .args([
-            "--exact",
-            "chat::usage::tests::archived_chats_still_count",
-            "--nocapture",
-          ])
+          .args(["--exact", "chat::usage::tests::usage_survives_restart", "--nocapture"])
           .env_clear()
           .env("HOME", dir.path())
           .env("ACORN_DIR", dir.path())
@@ -332,8 +329,7 @@ mod tests {
 
     let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
     assert!(hub::listen(tx));
-    let me = Assistant::acorn();
-    let main = hub::chat(&me).unwrap();
+    let main = hub::ready().unwrap();
     let kit = main.lock().kit(None);
     let call = async |name: &str, args| {
       let out = kit.call(name.into(), args, Default::default()).await;
@@ -354,23 +350,15 @@ mod tests {
     };
     if phase == "archive" {
       assert!(over_budget().is_none());
-      call(
-        "create_assistant",
-        json!({"name":"Scout","about":"test","effort":"low"}),
-      )
-      .await;
-      let scout = crate::assistant::find("Scout").unwrap();
-      let ours = hub::thread(&me, &scout).unwrap();
-      let theirs = hub::thread(&scout, &me).unwrap();
-      ours.lock().mem.look("unfold", 1);
-      theirs.lock().mem.look("search", 1);
+      main.lock().mem.look("unfold", 1);
+      main.lock().mem.look("search", 1);
       let at = crate::now_ms();
       for (engine, micros, at) in [
         (&main, 5_000_000, at - 2 * 86_400_000),
         (&main, 400_000, at),
-        (&hub::chat(&scout).unwrap(), 350_000, at),
-        (&ours, 200_000, at),
-        (&theirs, 150_000, at),
+        (&main, 350_000, at),
+        (&main, 200_000, at),
+        (&main, 150_000, at),
       ] {
         let meter = engine.lock().meter(Served::Chat);
         meter(Used {
@@ -381,16 +369,8 @@ mod tests {
         });
       }
       check().await;
-      call("archive_assistant", json!({"name":"Scout"})).await;
     }
     check().await;
-    for id in ["scout", "scout/default", "default/scout"] {
-      assert!(hub::get(id).is_none(), "usage resumed {id}");
-    }
-    if phase == "restart" {
-      call("restore_assistant", json!({"name":"Scout"})).await;
-      check().await;
-    }
   }
 
   #[test]

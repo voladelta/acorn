@@ -4,9 +4,7 @@
 // tool's result as a file's lines (a read's as its lines, a unified diff
 // as its file and hunks, any other text as lines named "result"); a
 // summary's text with its marks dropped; agents' names (`[FireAnt]`) as
-// links to their pages; an `@Name` being typed, its names and its
-// completion; and how use, tokens, money and time are said. Offsets here
-// are the string's own (UTF-16), as a textarea's caret counts.
+// links to their pages; formatting for usage, money and time.
 
 import { isName } from './names.ts';
 import type { Progress, Spend } from './wire.ts';
@@ -254,41 +252,6 @@ export function cutOff(s: string): [string, boolean] {
   return s.endsWith('[cut off]') ? [s.slice(0, -'[cut off]'.length).trimEnd(), true] : [s, false];
 }
 
-/** The `@` word the caret ends: its start and what follows the `@`
- * (`"ask @Ma|"` → [4, "Ma"]). A word starts the text or follows
- * whitespace. */
-export function mentionAt(s: string, caret: number): [number, string] | null {
-  const typed = s.slice(0, caret);
-  const m = typed.match(/(^|\s)(\S*)$/);
-  const start = typed.length - (m?.[2].length ?? 0);
-  const word = typed.slice(start);
-  return word.startsWith('@') ? [start, word.slice(1)] : null;
-}
-
-/** The names an `@` word may mean: those it starts first, then those it
- * is in, ignoring case. */
-export function namesFor(word: string, names: string[]): string[] {
-  const w = word.toLowerCase();
-  const starts = names.filter((n) => n.toLowerCase().startsWith(w));
-  const has = names.filter((n) => !n.toLowerCase().startsWith(w) && n.toLowerCase().includes(w));
-  return [...starts, ...has];
-}
-
-/** The text with the `@` word from `start` to the caret made `@name`, a
- * space after it, and the caret after that. */
-export function mentionDone(s: string, start: number, caret: number, name: string): [string, number] {
-  const space = /^\s/.test(s.slice(caret)) ? '' : ' ';
-  const head = `${s.slice(0, start)}@${name}${space}`;
-  return [head + s.slice(caret), head.length + (space ? 0 : 1)];
-}
-
-/** The name a message is alone (`"@Max"`), ignoring case. */
-export function mentionAlone(s: string, names: string[]): string | null {
-  const t = s.trim();
-  if (!t.startsWith('@')) return null;
-  const word = t.slice(1).trim().toLowerCase();
-  return names.find((n) => n.toLowerCase() === word) ?? null;
-}
 
 /** An import's minutes a micro-USD of its time (the compactor, measured
  * on a real import: 990 s for 162,900). */
