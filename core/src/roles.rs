@@ -83,9 +83,10 @@ fn update(change: impl FnOnce(&mut Vec<Role>) -> Result<String>) -> Result<Strin
 }
 
 pub fn save(mut role: Role) -> Result<String> {
-  role.name = role.name.trim().to_owned();
-  role.about = role.about.trim().to_owned();
-  role.instructions = role.instructions.trim().to_owned();
+  for field in [&mut role.name, &mut role.about, &mut role.instructions] {
+    field.truncate(field.trim_end().len());
+    field.drain(..field.len() - field.trim_start().len());
+  }
   ensure!(
     valid_name(&role.name),
     "Use 1-64 letters, digits, - or _, starting with a letter; not main or Acorn."
