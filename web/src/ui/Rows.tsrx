@@ -4,7 +4,7 @@
 // block's fill, its count of messages at its left (a click opens it into
 // its halves); an open block, its bar over its halves in a frame; the
 // user's words in a bubble at the right; a report framed, its agent's or
-// assistant's name on its edge (a click: its page, or the thread); the
+// freelancer's name on its edge (click for its log); the
 // assistant's words bare, as Markdown, a reply cut off ending so;
 // thinking and notes faint; a tool call on its fill, its emoji and name
 // first; a result as a file's lines, numbered, a diff's in green and red.
@@ -38,10 +38,9 @@ const GLYPHS: Record<string, string> = {
   delegate: '🤖',
   tell: '💬',
   fire: '✋',
-  create_assistant: '🐿️',
-  list_assistants: '👥',
-  search_assistants: '👥',
-  ask_assistant: '🗣️',
+  list_roles: '📋',
+  save_role: '💾',
+  remove_role: '🗑️',
   pin: '📌',
   unpin: '📌',
   usage: '💵',

@@ -18,12 +18,12 @@ function stickToEnd(el: HTMLDivElement | null, atEnd: boolean) {
 export function Chat() @{
   const ui = store.useUi();
   const m = ui.model;
-  const { parts, turn, whole, nodes, open, minds, fold, page, pages, head, state } = m;
-  const shown = ui.shown;
+  const { parts, turn, whole, nodes, open, minds, fold, page, pages, state } = m;
+  const shown = ui.chat.id;
   // each item keyed by its chat too: another's chat never shows in its rows
   const items = useMemo(() =>
     model
-      .body({ head, state, parts, turn, fold, nodes, whole, open, live: [], minds, pages, page })
+      .body({ state, parts, turn, fold, nodes, whole, open, live: [], minds, pages, page })
       .map((it) => ({ ...it, key: `${shown}:${it.key}` })),
   );
   const tail = model.tail(m);

@@ -29,9 +29,9 @@ export interface Shortcut {
 
 export const SURPRISES: Surprise[] = [
   {
-    title: 'Pull Max in mid-sentence',
-    body: 'Tag @Max right inside this chat to ask him for a second opinion in a clickable side thread — without leaving your conversation.',
-    prompt: '@Max what do you think of this approach?',
+    title: 'Get a second opinion from Max',
+    body: 'Max is a reusable expert role. A new freelancer starts with a brief, not your chat. Open the report to read the log.',
+    prompt: 'Delegate a review of this approach to Max',
     select: 'this approach',
   },
   {
@@ -53,9 +53,9 @@ export const SURPRISES: Surprise[] = [
     select: 'my secret key',
   },
   {
-    title: 'Add a specialist to your sidebar',
-    body: 'No settings forms or prompt boxes — describe who you want and they get a permanent spot in your sidebar with their own chat and memory.',
-    prompt: 'Make me a ruthless editor called Vera',
+    title: 'Save a specialist role',
+    body: 'Save instructions for later jobs. Each delegation starts a new log; ask Acorn to tell an existing freelancer to continue instead.',
+    prompt: 'Save a role for a ruthless editor called Vera',
     select: 'a ruthless editor called Vera',
   },
   {
@@ -71,13 +71,13 @@ export const GROUPS: Group[] = [
     title: 'Team',
     items: [
       {
-        label: 'Second opinion in a side thread',
-        prompt: '@Max what do you think?',
+        label: 'Second opinion from Max',
+        prompt: 'Ask Max: what do you think?',
         select: 'what do you think?',
       },
       {
-        label: 'Add a permanent sidebar specialist',
-        prompt: 'Make me an editor called Vera',
+        label: 'Save a reusable role',
+        prompt: 'Save a role for an editor called Vera',
         select: 'an editor called Vera',
       },
     ],
@@ -130,7 +130,6 @@ export const GROUPS: Group[] = [
 
 export const SHORTCUTS: Shortcut[] = [
   { keys: '⌘⇧F', label: 'Overview' },
-  { keys: '⌘B', label: 'Sidebar' },
   { keys: '⌘/', label: 'Field guide' },
   { keys: 'Esc', label: 'Back to chat' },
 ];

@@ -334,10 +334,15 @@ fn interrupted_message_and_agent_log() {
   // an agent's log
   use acorn_core::model::Model;
   let pro = Model::new("deepseek-v4-pro");
-  let name = mem.agent_new(Some(Effort::Low), pro.clone()).unwrap();
+  let meta = acorn_core::memory::AgentMeta {
+    effort: Some(Effort::Low),
+    model: pro,
+    ..Default::default()
+  };
+  let name = mem.agent_new(None, &meta).unwrap();
   drop(mem);
   let mut mem = Memory::load(&dir).unwrap();
-  assert_eq!(mem.agent_settings(&name), (Some(Effort::Low), pro));
+  assert_eq!(mem.agent_settings(&name), meta);
   mem.agent_push(&name, Kind::Note, "subagent").unwrap();
   mem
     .agent_push(&name, Kind::Echo, &format!("cat .env: {SECRET}"))

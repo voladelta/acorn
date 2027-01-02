@@ -102,7 +102,9 @@ function shown(name: string, x: Obj): [string, Code[]] {
       const tasks = Array.isArray(x.tasks) ? x.tasks : [];
       const n = tasks.length;
       const effort = typeof x.effort === 'string' ? ` · ${x.effort}` : '';
-      return [`${n} ${n === 1 ? 'agent' : 'agents'}${effort}`, tasks.flatMap(textBlock)];
+      return [`${n} ${n === 1 ? 'agent' : 'agents'}${effort}`, tasks.flatMap((task) =>
+        textBlock(typeof task === 'string' ? task : JSON.stringify(task, null, 2)),
+      )];
     }
     case 'tell':
       return [str('name'), 'message' in x ? textBlock(x.message) : []];

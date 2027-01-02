@@ -17,7 +17,6 @@
 //!   ACORN_LLM_ENDPOINT=... ACORN_LLM_API_KEY=... ACORN_LLM_MODEL=... \
 //!     cargo test -p acorn-core --test live_memory_eval -- --ignored --nocapture
 
-use acorn_core::assistant::Assistant;
 use acorn_core::chat::{Engine, hub};
 use acorn_core::memory::{Distill, Msg};
 use acorn_core::wire::{Command, Event, Wait};
@@ -117,7 +116,7 @@ async fn endless_chat_recall_ux_and_cache_eval() {
   }
   let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
   assert!(hub::listen(tx));
-  let engine = hub::chat(&Assistant::acorn()).unwrap();
+  let engine = hub::ready().unwrap();
 
   let seed_started = Instant::now();
   let seed_end = {

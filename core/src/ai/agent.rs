@@ -1284,7 +1284,7 @@ mod tests {
     }
     let (tx, _events) = mpsc::unbounded_channel();
     assert!(crate::chat::hub::listen(tx));
-    let engine = crate::chat::hub::chat(&crate::assistant::all()[0]).unwrap();
+    let engine = crate::chat::hub::ready().unwrap();
     engine
       .lock()
       .mem

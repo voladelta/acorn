@@ -1,13 +1,6 @@
 // Acorn
 // =====
-// The window around the assistants' chats, in a browser:
-// the sidebar (the assistants), a header (the sidebar's button, the
-// assistant's name and who it is, an import's progress, the server not
-// reached), the chat, and a footer (a note, what is pinned, today's cost, the
-// images waiting, the message box, the tabs while agents work). You act
-// by words alone; hands only look. The keys, all for looking: Esc goes
-// back to your chat; Ctrl+Tab to the next tab; ⌘⇧F shows the overview,
-// and again the chat; ⌘B hides the sidebar, and again shows it.
+// One chat with live freelancer tabs and the Field guide.
 
 import { mergeProps } from '@octanejs/base-ui/merge-props';
 import BookOpen from '@octanejs/lucide/icons/book-open';
@@ -21,7 +14,6 @@ import { progressShow, useHint, usdShow } from '../text.ts';
 import { Chat } from './Chat.tsrx';
 import { Composer } from './Composer.tsrx';
 import { Guide } from './Guide.tsrx';
-import { MobileAssistants, Side, SideChip } from './Side.tsrx';
 import { Tip } from './Tip.tsrx';
 
 function typing(target: EventTarget | null): boolean {
@@ -43,9 +35,6 @@ export function App() @{
       } else if (mod && e.shiftKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         store.act({ t: 'fold', on: store.get().model.fold === null });
-      } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'b') {
-        e.preventDefault();
-        store.set({ side: !store.get().side });
       } else if (mod && !e.shiftKey && e.key === '/') {
         e.preventDefault();
         store.set({ guide: !store.get().guide });
@@ -67,7 +56,6 @@ export function App() @{
         void store.addPics(e.dataTransfer?.files ?? []).catch((err) => store.note(String(err)));
       }}
     >
-      <Side />
       <main class="flex min-w-0 flex-1 flex-col">
         <Header />
         <Chat />
@@ -78,12 +66,9 @@ export function App() @{
   </TooltipProvider>
 }
 
-/** Desktop: sidebar toggle (when hidden), assistant name & about, status
- * badges, overview indicator, and today's cost. Mobile: centered Atelier
- * assistant switcher pill, with status badges neatly below when active. */
 function Header() @{
   const ui = store.useUi();
-  const me = store.me(ui);
+  const me = ui.chat;
   const s = ui.model.state;
   const importing = s?.importing ?? null;
   const today = s?.today && s.today.n > 0 ? s.today : null;
@@ -91,7 +76,7 @@ function Header() @{
 
   <div class="shrink-0">
     <header class="relative z-20 flex h-[52px] items-center justify-center border-b border-border px-4 md:justify-between md:px-6">
-      <MobileAssistants />
+      <button type="button" class="font-serif text-[17px] md:hidden" onClick={() => store.back()}>{me.name as string}</button>
 
       <div class="absolute right-3 md:hidden">
         <Button
@@ -106,9 +91,6 @@ function Header() @{
       </div>
 
       <div class="hidden min-w-0 items-center gap-3 md:flex">
-        @if (!ui.side) {
-          <SideChip />
-        }
         <button type="button" class="flex min-w-0 cursor-pointer items-baseline gap-2.5 truncate text-left" onClick={() => store.back()}>
           <span class="font-serif text-[17px] font-medium">{me.name as string}</span>
           @if (me.about) {
@@ -218,7 +200,7 @@ function Footer() @{
   const ui = store.useUi();
   const pins = ui.model.state?.pins ?? [];
   const tabs = model.tabs(ui.model);
-  const me = store.me(ui).name;
+  const me = ui.chat.name;
 
   <footer class="shrink-0 border-t border-border bg-background px-5 pt-2.5 pb-3.5 sm:px-7">
     <div class="mx-auto flex w-full max-w-[680px] flex-col gap-2">
@@ -243,19 +225,19 @@ function Footer() @{
       }
       <Composer />
       @if (tabs.length > 1) {
-        <div class="flex flex-wrap items-center gap-4 pt-0.5">
+        <div class="flex max-h-28 flex-wrap items-center gap-x-4 gap-y-2 overflow-y-auto py-1">
           @for (const name of tabs; key name ?? '') {
             const on = name === ui.model.page;
             <button
               type="button"
               class={cn(
-                'flex cursor-pointer items-center gap-1.5 text-[12px] transition-colors',
+                'flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 text-[12px] transition-colors',
                 on ? 'font-medium text-foreground' : 'text-muted-foreground hover:text-foreground',
               )}
               onClick={() => store.act({ t: 'goto', name })}
             >
               <span class={cn('size-1.5 rounded-full', on ? 'bg-acorn-accent' : 'bg-muted-foreground/45')} />
-              <span>{(name ?? me) as string}</span>
+              <span class="truncate">{(name ?? me) as string}</span>
             </button>
           }
         </div>

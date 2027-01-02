@@ -143,10 +143,6 @@ pub enum Event {
     id: u64,
     spend: Spend,
   },
-  /// An assistant made (`create_assistant`), to list and start.
-  Assistant(crate::assistant::Assistant),
-  /// An assistant archived (`archive_assistant`), by id, to drop.
-  Gone(String),
 }
 
 /// What the app sends: the person's words, and looks. Every other act is

@@ -3,9 +3,9 @@
 //! level's lines still name, and what it cost. Run with ACORN_LLM_API_KEY:
 //! cargo test -p acorn-core --test live_compactor -- --ignored --nocapture
 
+use acorn_core::Kind;
 use acorn_core::chat::hub;
 use acorn_core::memory::{Msg, Part};
-use acorn_core::{Kind, assistant::Assistant};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -98,7 +98,7 @@ async fn which_facts_survive_each_level() {
   let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
   assert!(hub::listen(tx));
   tokio::spawn(async move { while rx.recv().await.is_some() {} });
-  let engine = hub::chat(&Assistant::acorn()).unwrap();
+  let engine = hub::ready().unwrap();
   let began = Instant::now();
   let count = {
     let mut chat = engine.lock();

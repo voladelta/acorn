@@ -6,9 +6,7 @@
 //! step to end. A
 //! turn runs its calls till no message waits; each call takes the latest
 //! messages whole, waiting only for summaries before them (`settle`). A
-//! thread's turn ends with its reply
-//! (every call's, or why there was none) sent to its asker; one that
-//! asked for an import begins it.
+//! pending import begins when the turn ends.
 
 use super::{Calling, Chat, Engine, Eye, Phase, Span, veil};
 use crate::ai::{self, Event as AiEvent};
@@ -104,10 +102,9 @@ impl Engine {
     });
   }
 
-  /// Calls while messages wait; then a thread's reply goes to its asker,
-  /// and an import asked for begins.
+  /// Handle pending messages before starting an import.
   async fn turn(self: Arc<Self>) {
-    let (reply, then) = loop {
+    let then = loop {
       {
         // whether it ends, and its end, under one lock: a message taken
         // meanwhile either waits here or begins a turn of its own
@@ -118,13 +115,6 @@ impl Engine {
       }
       self.clone().call().await;
     };
-    if let Some((text, asks)) = reply {
-      let name = self.lock().me.name.clone();
-      match super::hub::chat(&asks) {
-        Ok(asker) => asker.lock().heard(&format!("[{name}]\n{text}")),
-        Err(why) => eprintln!("acorn: {name}'s reply to {}: {why}", asks.name),
-      }
-    }
     if let Some(want) = then {
       self.import(want).await;
     }
@@ -157,7 +147,7 @@ impl Engine {
       }
     }
     let from = from.unwrap();
-    let threads = self.threads();
+    let roles = Block::new(crate::roles::prompt_summary(), false);
     let call = {
       let mut chat = self.lock();
       let msgs = std::mem::take(&mut chat.wait);
@@ -170,10 +160,9 @@ impl Engine {
       let turn_block = Block::new(format!("{HEAD}{text}"), true);
       let at_work = chat.at_work();
       let share = chat.share();
-      let threads_bytes: usize = threads.iter().map(|b| b.text.len()).sum();
       let mandatory_bytes =
-        share.system.len() + TOOL_SPEC_BYTES + at_work.text.len() + threads_bytes + turn_block.text.len();
-      let facts = crate::facts::prompt(&chat.me.id);
+        share.system.len() + TOOL_SPEC_BYTES + at_work.text.len() + roles.text.len() + turn_block.text.len();
+      let facts = crate::facts::prompt(&chat.id);
       let excluded: Vec<(u64, u64)> = msgs.iter().map(|m| (m.id, m.end)).collect();
       let plan = chat.mem.plan(&PlanInput {
         from,
@@ -192,11 +181,11 @@ impl Engine {
       // 1. <chat> compressed history (0..from) — frozen between hot_from checkpoints
       // 2. Durable memory (Facts + Memory Notebook + Pinned)
       // 3. Latest messages verbatim (from..count) — strictly append-only between checkpoints
-      // 4. Volatile tail (Agents at work + Threads + new Turn)
+      // 4. Volatile tail (Agents at work + Roles + new Turn)
       let (mut blocks, mut imgs) = plan.render_blocks(&chat.mem);
       imgs.extend(says.into_iter().flat_map(|s| s.imgs));
       blocks.push(at_work);
-      blocks.extend(threads);
+      blocks.push(roles);
       blocks.push(turn_block);
       let ask = ai::Ask {
         blocks,
@@ -228,13 +217,6 @@ impl Engine {
     chat.wait.splice(0..0, sent.into_iter().skip(taken));
     if !end.ok && !halt.is_cancelled() {
       chat.failed(&end.text);
-    }
-    if !halt.is_cancelled() {
-      chat.answer(&if end.ok {
-        end.text
-      } else {
-        format!("(no answer: {})", end.text)
-      });
     }
     chat.change();
   }
@@ -269,14 +251,7 @@ impl Chat {
     !matches!(self.phase, Phase::Idle)
   }
 
-  /// The turn ended: its state cleared and told; what it leaves, a
-  /// thread's reply to its asker and an import asked for.
-  fn end_turn(
-    &mut self,
-  ) -> (
-    Option<(String, crate::assistant::Assistant)>,
-    Option<crate::import::Want>,
-  ) {
+  fn end_turn(&mut self) -> Option<crate::import::Want> {
     self.phase = Phase::Idle;
     self.sent.clear();
     self.wait.clear();
@@ -284,12 +259,7 @@ impl Chat {
     self.spent();
     self.after();
     self.change();
-    let reply = self
-      .reply
-      .take()
-      .filter(|_| !self.mem.compaction.is_stopped())
-      .zip(self.with.clone());
-    (reply, self.then.take())
+    self.then.take()
   }
 
   /// Where a call's messages currently go whole from (pure read for UI state).
@@ -305,19 +275,6 @@ impl Chat {
   pub(super) fn advance_from(&mut self) -> u64 {
     let first = self.wait.first().map_or(self.mem.count, |m| m.id);
     self.mem.advance_hot(first)
-  }
-
-  /// A thread's call's answer, joined to the turn's reply (none outside
-  /// a thread).
-  fn answer(&mut self, text: &str) {
-    if self.with.is_none() || text.trim().is_empty() {
-      return;
-    }
-    let reply = self.reply.get_or_insert_default();
-    if !reply.is_empty() {
-      reply.push_str("\n\n");
-    }
-    reply.push_str(text.trim());
   }
 
   /// A failed turn's why, as a note.
@@ -616,17 +573,6 @@ impl Chat {
       call.stop();
     }
     self.stop_agents(None);
-  }
-
-  /// A message from outside the chat (another assistant's reply), as an
-  /// agent's report is: logged, and taken, never cutting in.
-  pub(super) fn heard(&mut self, text: &str) {
-    let text = text.to_string();
-    self.hold(move |chat| {
-      let msg = chat.push(None, Kind::Work, &text);
-      chat.take(msg);
-      chat.change();
-    });
   }
 
   pub(super) fn save(&self) {

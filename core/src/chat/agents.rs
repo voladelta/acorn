@@ -19,22 +19,71 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
 
-/// How many of a thread's latest lines the user's chat sees each turn.
-const THREAD_LINES: usize = 8;
+use crate::memory::AgentMeta;
+use crate::roles::{self, ContextMode};
 
-/// A thread's lines named, and who speaks in them: its user is the
-/// assistant who asked, never the user.
-fn thread_head(asks: &str) -> String {
-  format!("## With {asks} (there, user is {asks}, who asked, and unii is you)")
+struct Task {
+  text: String,
+  name: Option<String>,
+  meta: AgentMeta,
 }
 
+impl Task {
+  fn parse(item: &Value, defaults: &Value) -> Result<Self, Out> {
+    let task = item
+      .as_str()
+      .or_else(|| item["task"].as_str())
+      .unwrap_or_default()
+      .trim();
+    if task.is_empty() {
+      return Err(Out::fail("Give a nonempty task."));
+    }
+    let field = |key: &str| item.get(key).unwrap_or(&defaults[key]);
+    let role = match field("role") {
+      Value::Null => None,
+      Value::String(name) => Some(roles::find(name).map_err(|e| Out::fail(e.to_string()))?),
+      _ => return Err(Out::fail("Give a role name.")),
+    };
+    let name = match &item["name"] {
+      Value::Null => None,
+      Value::String(name) if roles::valid_name(name.trim()) => Some(name.trim().to_owned()),
+      _ => return Err(Out::fail("Invalid freelancer name.")),
+    };
+    let model = match field("model") {
+      Value::Null => role
+        .as_ref()
+        .and_then(|r| r.model.clone())
+        .unwrap_or_else(|| config::get().llm_model.clone()),
+      m => requested_model(m)?,
+    };
+    let effort = match field("effort") {
+      Value::Null => role.as_ref().and_then(|r| r.effort),
+      v => Some(v.as_str().and_then(Effort::parse).ok_or_else(|| no_effort(v))?),
+    };
+    let context = match field("context") {
+      Value::Null => role.as_ref().map_or_default(|r| r.context),
+      v => serde_json::from_value(v.clone()).map_err(|_| Out::fail("Context must be brief or chat."))?,
+    };
+    let meta = AgentMeta {
+      model,
+      effort,
+      context,
+      role: role.as_ref().map(|r| r.name.clone()),
+      instructions: role.map_or_default(|r| r.instructions),
+    };
+    Ok(Self {
+      text: task.into(),
+      name,
+      meta,
+    })
+  }
+}
 /// An agent: its model and effort, what it does, what streams
 /// (and its end kept back, `Chat::tail`), its tool calls awaiting their
 /// results, the view its calls get, its replies so far.
 pub struct Agent {
   pub name: String,
-  effort: Option<Effort>,
-  model: Model,
+  meta: AgentMeta,
   doing: Doing,
   pub(super) live: Vec<Live>,
   pub(super) tail: String,
@@ -67,11 +116,10 @@ enum Doing {
 }
 
 impl Agent {
-  fn new(name: &str, effort: Option<Effort>, model: Model, view: View) -> Agent {
+  fn new(name: &str, meta: AgentMeta, view: View) -> Agent {
     Agent {
       name: name.into(),
-      effort,
-      model,
+      meta,
       doing: Doing::Idle,
       live: vec![],
       tail: String::new(),
@@ -118,20 +166,18 @@ pub struct Kit {
   /// Its assistant's work dir.
   work: PathBuf,
   who: String,
-  /// Its chat is a thread (`hub`): no tools of the user's.
-  thread: bool,
+
   /// What stops the turn the call serves (an agent's view waits on it).
   halt: CancellationToken,
-  /// The bridge whose assistant's chat with the user this is: its tools.
-  bridge: Option<Arc<dyn crate::bridge::Bridge>>,
+  bridges: Vec<Arc<dyn crate::bridge::Bridge>>,
   /// How many secrets were purged as its call's prompt was read.
   since: usize,
 }
 
 impl Toolbox for Kit {
   fn specs(&self) -> Vec<Spec> {
-    let mut specs = tools::list(&self.who, self.thread);
-    specs.extend(self.bridge.iter().flat_map(|b| b.specs()));
+    let mut specs = tools::list(&self.who);
+    specs.extend(self.bridges.iter().flat_map(|b| b.specs()));
     specs
   }
 
@@ -147,34 +193,20 @@ impl Toolbox for Kit {
 
   fn call(&self, name: String, input: Value, cancel: CancellationToken) -> BoxFuture<'static, Out> {
     let (engine, cwd, halt) = (self.engine.clone(), self.work.join(&self.who), self.halt.clone());
-    if let Some(bridge) = self
-      .bridge
-      .as_ref()
-      .filter(|b| b.specs().iter().any(|s| s.name == name))
-    {
+    if let Some(bridge) = self.bridges.iter().find(|b| b.specs().iter().any(|s| s.name == name)) {
       return bridge.call(name, input, cancel);
     }
     let specs = (name == "abilities").then(|| self.specs());
-    let (who, thread) = (self.who.clone(), self.thread);
+    let who = self.who.clone();
     async move {
       let Some(engine) = engine.upgrade() else {
         return Out::fail("Acorn quit.");
       };
       if let Some(specs) = specs {
-        let me = engine.lock().me.clone();
-        let about = me.brief().map_or_else(String::new, |a| format!(" · {a}"));
-        let part = if who != MAIN {
-          format!("{who}, an agent {} delegated one task to", me.name)
-        } else if thread {
-          format!(
-            "{}{about}, answering another assistant in your thread with them",
-            me.name
-          )
+        let part = if who == MAIN {
+          "Acorn, the user's assistant".into()
         } else {
-          format!(
-            "{}{about}, one of the user's assistants, in your chat with the user",
-            me.name
-          )
+          format!("{who}, a freelancer working for Acorn")
         };
         let project = input["dir"].as_str().unwrap_or_default().to_string();
         return Out::ok(crate::extend::abilities(
@@ -190,7 +222,7 @@ impl Toolbox for Kit {
         let meter = engine.lock().meter(kind);
         return crate::luau::run(&input, cwd, cancel, meter).await;
       }
-      engine.tool(cwd, &name, input, cancel, halt).await
+      engine.tool(&who, cwd, &name, input, cancel, halt).await
     }
     .boxed()
   }
@@ -230,6 +262,7 @@ where
 impl Engine {
   async fn tool(
     self: Arc<Self>,
+    who: &str,
     cwd: PathBuf,
     name: &str,
     input: Value,
@@ -237,10 +270,33 @@ impl Engine {
     halt: CancellationToken,
   ) -> Out {
     let str = |k: &str| text(&input, k);
+    // Enforce the boundary even for calls not advertised in the tool schema.
+    if who != MAIN && !matches!(name, "unfold" | "date" | "search" | "list_skills" | "load_skill") {
+      return Out::fail("Unavailable to freelancers.");
+    }
     match name {
+      "unfold" if who != MAIN => match number(&input["id"]) {
+        Some(id) => Out::ok(self.lock().mem.agent_unfold(
+          who,
+          id,
+          num(&input, "around", 0),
+          num(&input, "at", 0) as usize,
+        )),
+        None => Out::fail("Give a numeric id in your own chat."),
+      },
       "unfold" => self.unfold(&input),
-      "date" => Out::ok(self.lock().mem.date(num(&input, "id", u64::MAX))),
-      "search" => Out::ok(self.search_tool(&input)),
+      "date" => {
+        let Some(id) = number(&input["id"]) else {
+          return Out::fail("Give a numeric message id.");
+        };
+        let chat = self.lock();
+        Out::ok(if who == MAIN {
+          chat.mem.date(id)
+        } else {
+          chat.mem.agent_date(who, id)
+        })
+      }
+      "search" => Out::ok(self.search_tool(who, &input)),
       "list_skills" => {
         Out::ok(crate::skills::list_for(&crate::skills::roots(&cwd, &str("dir")), &str("task"), &cancel).await)
       }
@@ -271,8 +327,12 @@ impl Engine {
       "tree" => self.tree().await.map_or_else(Out::fail, |file| {
         Out::ok(format!("Opened in the browser: {}.", file.display()))
       }),
-      "list_assistants" => Out::ok(self.lock().peers(&str("query"))),
-      "ask_assistant" => self.ask(&str("name"), &str("message")),
+      "list_roles" => roles::list(&str("query")).map_or_else(|e| Out::fail(e.to_string()), Out::ok),
+      "save_role" => serde_json::from_value(input)
+        .map_err(anyhow::Error::from)
+        .and_then(roles::save)
+        .map_or_else(|e| Out::fail(e.to_string()), Out::ok),
+      "remove_role" => roles::remove(&str("name")).map_or_else(|e| Out::fail(e.to_string()), Out::ok),
       "remember" => self.remember(&input).await,
       "forget" => self.forget(&input).await,
       "purge" | "unpurge" => self.purge_tool(&input, name == "unpurge"),
@@ -287,31 +347,17 @@ impl Engine {
         input["text"].as_str().unwrap_or_default(),
       )
       .map_or_else(Out::fail, Out::ok),
-      "create_assistant" => self.create_assistant(&input),
-      "archive_assistant" => self.archive_assistant(&str("name")),
-      "restore_assistant" => match crate::assistant::restore(&str("name")) {
-        Ok(back) => self.listed(
-          format!(
-            "Restored {}, {}; they are in the sidebar, their chat as it was.",
-            back.name, back.about
-          ),
-          back,
-        ),
-        Err(why) => Out::fail(why),
-      },
+
       _ => Out::fail(format!("No tool {name}.")),
     }
   }
 
   /// A line of the chat opened (a message whole with optional surrounding
   /// context `around`, or multi-level summary expansion `depth`), an agent's
-  /// log, or a thread with another assistant.
+  /// log when explicitly requested.
   fn unfold(&self, input: &Value) -> Out {
     let at = num(input, "at", 0) as usize;
-    if let Some(lines) = input["id"].as_str().and_then(|name| self.thread_lines(name)) {
-      self.lock().mem.look("unfold", 1);
-      return Out::ok(clip::page(&lines, at));
-    }
+
     let mut chat = self.lock();
     let n = num(input, "n", 1);
     let depth = num(input, "depth", 1) as u32;
@@ -335,7 +381,7 @@ impl Engine {
 
   /// Unified hybrid search across facts, memory notebook, verbatim chat
   /// messages, tree summaries, and agent logs.
-  fn search_tool(&self, input: &Value) -> String {
+  fn search_tool(&self, who: &str, input: &Value) -> String {
     let query = text(input, "query");
     if query.is_empty() {
       return "Give query: words, names, or IDs to search for.".into();
@@ -355,7 +401,7 @@ impl Engine {
     let sort = memory::Sort::parse(&text(input, "sort"));
 
     let chat = self.lock();
-    let me_id = chat.me.id.clone();
+    let me_id = chat.id.clone();
     let opts = memory::SearchOpts {
       kind: kind_filter,
       since: (!since_str.is_empty()).then_some(since_str.as_str()),
@@ -375,7 +421,15 @@ impl Engine {
         .collect::<Vec<_>>()
         .join("\n")
     };
-
+    if who != MAIN {
+      let (hits, _) = chat.mem.search_log(who, &query, &opts);
+      chat.mem.look("search", hits.len());
+      return if hits.is_empty() {
+        "No matches.".into()
+      } else {
+        format_hits(&hits)
+      };
+    }
     if want("facts") {
       let hits = crate::facts::search(&me_id, &query, n);
       total_hits += hits.len();
@@ -425,15 +479,14 @@ impl Engine {
         });
       }
     }
-    if want("agents") {
-      let hits = chat.mem.search_agents(&query, n);
+    if scope == "agents" {
+      let agent = text(input, "agent");
+      let hits = chat
+        .mem
+        .search_agents(&query, n, (!agent.is_empty()).then_some(agent.as_str()));
       total_hits += hits.len();
       if !hits.is_empty() {
-        sections.push(if scope == "agents" {
-          format_hits(&hits)
-        } else {
-          format!("## Agents\n{}", format_hits(&hits))
-        });
+        sections.push(format_hits(&hits));
       }
     }
 
@@ -446,24 +499,17 @@ impl Engine {
   }
 
   async fn delegate_tool(self: &Arc<Self>, input: &Value, halt: &CancellationToken) -> Out {
-    let model = match requested_model(&input["model"]) {
-      Ok(model) => model,
-      Err(why) => return why,
+    let Some(items) = input["tasks"].as_array() else {
+      return Out::fail("Give tasks as an array.");
     };
-    let effort = match &input["effort"] {
-      Value::Null => None,
-      e => match e.as_str().and_then(Effort::parse) {
-        Some(effort) => Some(effort),
-        None => return no_effort(e),
-      },
-    };
-    let tasks: Vec<String> = input["tasks"]
-      .as_array()
-      .into_iter()
-      .flatten()
-      .map(|t| t.as_str().map_or_else(|| t.to_string(), str::to_string))
-      .collect();
-    Out::ok(self.delegate(tasks, effort, model, halt).await)
+    let tasks = items
+      .iter()
+      .map(|item| Task::parse(item, input))
+      .collect::<Result<Vec<_>, _>>();
+    match tasks {
+      Ok(tasks) => Out::ok(self.delegate(tasks, halt).await),
+      Err(why) => why,
+    }
   }
 
   /// The agent named, or every one at work (None), fired.
@@ -516,10 +562,9 @@ impl Engine {
   async fn remember(&self, input: &Value) -> Out {
     let (me, chat, msg) = {
       let chat = self.lock();
-      (chat.me.id.clone(), chat.id.clone(), chat.mem.count.saturating_sub(1))
+      (chat.id.clone(), chat.id.clone(), chat.mem.count.saturating_sub(1))
     };
     let fact = crate::facts::Fact {
-      mine: text(input, "for") == "me",
       subject: text(input, "subject"),
       predicate: text(input, "predicate"),
       value: text(input, "value"),
@@ -533,7 +578,7 @@ impl Engine {
   }
 
   async fn forget(&self, input: &Value) -> Out {
-    let me = self.lock().me.id.clone();
+    let me = self.lock().id.clone();
     let Some(id) = number(&input["id"]) else {
       return Out::fail("Give id: the fact's number.");
     };
@@ -558,74 +603,32 @@ impl Engine {
     }
   }
 
-  fn create_assistant(&self, input: &Value) -> Out {
-    let model = match requested_model(&input["model"]) {
-      Ok(model) => model,
-      Err(why) => return why,
-    };
-    let effort = match &input["effort"] {
-      Value::Null => config::get().llm_reasoning_effort,
-      val => match val.as_str().and_then(Effort::parse) {
-        Some(effort) => effort,
-        None => return no_effort(val),
-      },
-    };
-    match crate::assistant::add(
-      &text(input, "name"),
-      &text(input, "about"),
-      &text(input, "instructions"),
-      &text(input, "welcome"),
-      effort,
-      model,
-    ) {
-      Ok(made) => self.listed(
-        format!("Created {}, {}; they are in the sidebar.", made.name, made.about),
-        made,
-      ),
-      Err(why) => Out::fail(why),
-    }
-  }
-
-  fn archive_assistant(&self, name: &str) -> Out {
-    let me = self.lock().me.id.clone();
-    match crate::assistant::archive(name, &me) {
-      Ok(gone) => {
-        super::hub::close(&gone.id);
-        self.lock().all(Event::Gone(gone.id.clone()));
-        Out::ok(format!(
-          "Archived {}: off the sidebar, their chat and files kept; restore_assistant brings them back.",
-          gone.name
-        ))
-      }
-      Err(why) => Out::fail(why),
-    }
-  }
-
-  /// An assistant made or restored: its chat opened, and the app told
-  /// to list it.
-  fn listed(&self, said: String, it: crate::assistant::Assistant) -> Out {
-    let _ = super::hub::chat(&it);
-    self.lock().all(Event::Assistant(it));
-    Out::ok(said)
-  }
-
-  async fn delegate(
-    self: &Arc<Self>,
-    tasks: Vec<String>,
-    effort: Option<Effort>,
-    model: Model,
-    halt: &CancellationToken,
-  ) -> String {
+  async fn delegate(self: &Arc<Self>, tasks: Vec<Task>, halt: &CancellationToken) -> String {
     if tasks.is_empty() {
       return "No tasks.".into();
     }
-    let view = match self.view(halt).await {
-      Ok(view) => view,
-      Err(why) => return why,
+    let view = if tasks.iter().any(|t| t.meta.context == ContextMode::Chat) {
+      match self.view(halt).await {
+        Ok(v) => v,
+        Err(why) => return why,
+      }
+    } else {
+      View::default()
     };
-    let names: Vec<String> = tasks
-      .iter()
-      .map(|task| self.lock().start(effort, model.clone(), task, view.clone()))
+    let names: Vec<_> = tasks
+      .into_iter()
+      .map(|task| {
+        let mut chat = self.lock();
+        let view = if task.meta.context == ContextMode::Chat {
+          view.clone()
+        } else {
+          View {
+            blocks: vec![],
+            since: chat.secrets.len(),
+          }
+        };
+        chat.start(task, view)
+      })
       .collect();
     format!(
       "Delegated to {}. Each one's report will reach you as a message when it finishes.",
@@ -637,7 +640,7 @@ impl Engine {
   /// reads it; one starting reads it as it starts; an idle one starts,
   /// going on from its chat.
   pub(super) async fn tell_agent(self: &Arc<Self>, name: &str, message: &str) -> String {
-    let halt = {
+    let (halt, context) = {
       let mut chat = self.lock();
       let Some(agent) = chat.agent(name) else {
         return format!("No agent {name} to tell.");
@@ -663,16 +666,24 @@ impl Engine {
           None
         }
       };
+      let context = agent.meta.context;
       chat.push(Some(name), Kind::User, message);
       if let Some(reply) = reply {
         return reply;
       }
       chat.change();
-      chat.halt.clone()
+      (chat.halt.clone(), context)
     };
-    let view = match self.view(&halt).await {
-      Ok(view) => view,
-      Err(why) => return why,
+    let view = if context == ContextMode::Brief {
+      View {
+        blocks: vec![],
+        since: self.lock().secrets.len(),
+      }
+    } else {
+      match self.view(&halt).await {
+        Ok(view) => view,
+        Err(why) => return why,
+      }
     };
     let mut chat = self.lock();
     let Some(agent) = chat.agents.get_mut(name) else {
@@ -692,69 +703,6 @@ impl Engine {
     format!("Sent. {name}'s reply will reach you as a message.")
   }
 
-  /// Another assistant asked, in their thread (`hub`): its reply comes
-  /// back as a message.
-  fn ask(self: &Arc<Self>, name: &str, message: &str) -> Out {
-    let me = self.lock().me.clone();
-    let Some(them) = crate::assistant::find(name) else {
-      return Out::fail(format!("No assistant {name}; list_assistants names them."));
-    };
-    if them.id == me.id {
-      return Out::fail("That's you.");
-    }
-    if message.is_empty() {
-      return Out::fail("Ask something: message is empty.");
-    }
-    match super::hub::thread(&them, &me) {
-      Ok(thread) => {
-        thread.command(crate::wire::Command::Say {
-          text: message.into(),
-          images: vec![],
-          via: None,
-        });
-        Out::ok(format!(
-          "Asked {}. Their reply will reach you as a message \"[{}]\".",
-          them.name, them.name
-        ))
-      }
-      Err(why) => Out::fail(why),
-    }
-  }
-
-  /// Your threads, where other assistants asked you, as the user's chat
-  /// sees them: each one's latest lines, `unfold` giving one whole. None in
-  /// a thread, or with none. Read before the chat is locked: a thread
-  /// locks its asker's chat to answer, so the two never wait on each
-  /// other.
-  pub(super) fn threads(&self) -> Option<Block> {
-    if self.id.contains('/') {
-      return None;
-    }
-    let mine = format!("{}/", self.id);
-    let said: Vec<String> = super::hub::all()
-      .into_iter()
-      .filter(|e| e.id.starts_with(&mine))
-      .filter_map(|e| {
-        let chat = e.lock();
-        let latest = chat.mem.view_lines(THREAD_LINES);
-        let head = thread_head(&chat.with.as_ref()?.name);
-        (!latest.is_empty()).then(|| format!("{head}\n{}\n", latest.join("\n")))
-      })
-      .collect();
-    (!said.is_empty()).then(|| {
-            Block::new(format!("Your threads, where other assistants asked you for the user (each one's latest lines; its ids are the thread's, not this chat's; unfold(\"Name\") gives one whole):\n{}\n", said.join("\n")), false)
-        })
-  }
-
-  /// Your thread with the assistant named, whole (any case); None: no
-  /// such assistant, or no thread with them.
-  fn thread_lines(&self, name: &str) -> Option<String> {
-    let asks = crate::assistant::find(name)?;
-    let thread = super::hub::get(&format!("{}/{}", self.id, asks.id))?;
-    let lines = thread.lock().mem.view_lines(usize::MAX);
-    Some(format!("{}\n{}", thread_head(&asks.name), lines.join("\n")))
-  }
-
   /// The chat's view, durable memory (facts, memory notebook, pins) and whole
   /// tail; else why there is none (work stopped).
   async fn view(&self, halt: &CancellationToken) -> Result<View, String> {
@@ -767,7 +715,7 @@ impl Engine {
       return Err("Stopped.".into());
     }
     let chat = self.lock();
-    let facts = crate::facts::prompt(&chat.me.id);
+    let facts = crate::facts::prompt(&chat.id);
     let plan = chat.mem.plan(&memory::PlanInput {
       from,
       exclude: &[],
@@ -822,27 +770,25 @@ impl Chat {
   pub(super) fn kit(&self, agent: Option<&Agent>) -> Arc<dyn Toolbox> {
     Arc::new(Kit {
       engine: self.this.clone(),
-      work: self.me.work(),
+      work: config::get().work.clone(),
       who: agent.map_or(MAIN, |a| a.name.as_str()).to_string(),
-      thread: self.with.is_some(),
+
       halt: self.halt.clone(),
-      bridge: (agent.is_none() && self.with.is_none())
-        .then(|| crate::bridge::of(&self.me.id))
-        .flatten(),
+      bridges: if agent.is_none() { crate::bridge::all() } else { vec![] },
       since: agent.map_or(self.secrets.len(), |a| a.view.since),
     })
   }
 
   /// An agent started on its task, its log opened with what it is.
-  fn start(&mut self, effort: Option<Effort>, model: Model, task: &str, view: View) -> String {
-    let name = match self.mem.agent_new(effort, model.clone()) {
+  fn start(&mut self, task: Task, view: View) -> String {
+    let name = match self.mem.agent_new(task.name.as_deref(), &task.meta) {
       Ok(name) => name,
       Err(err) => return format!("(no agent: {err})"),
     };
-    let _ = std::fs::create_dir_all(self.me.work().join(&name));
-    self.agents.insert(name.clone(), Agent::new(&name, effort, model, view));
+    let _ = std::fs::create_dir_all(config::get().work.clone().join(&name));
+    self.agents.insert(name.clone(), Agent::new(&name, task.meta, view));
     self.push(Some(&name), Kind::Note, SUB_NOTE);
-    self.push(Some(&name), Kind::User, task);
+    self.push(Some(&name), Kind::User, &task.text);
     if let Some(call) = self.call_agent(&name) {
       tokio::spawn(self.engine().run(name.clone(), call));
     }
@@ -865,10 +811,8 @@ impl Chat {
   fn agent(&mut self, name: &str) -> Option<&mut Agent> {
     if !self.agents.contains_key(name) {
       self.mem.agent(name)?;
-      let (effort, model) = self.mem.agent_settings(name);
-      self
-        .agents
-        .insert(name.into(), Agent::new(name, effort, model, View::default()));
+      let meta = self.mem.agent_settings(name);
+      self.agents.insert(name.into(), Agent::new(name, meta, View::default()));
     }
     self.agents.get_mut(name)
   }
@@ -878,15 +822,20 @@ impl Chat {
   fn agent_ask(&self, name: &str) -> Option<ai::Ask> {
     let agent = self.agents.get(name)?;
     let log = Block::new(self.mem.agent_reads(name), true);
-    let system = tools::system(&tools::sub(&self.me.work()));
+    let system = tools::system(&tools::sub(&config::get().work, &agent.meta));
     let effort = agent
+      .meta
       .effort
       .or(config::get().agents)
       .unwrap_or(config::get().llm_reasoning_effort);
-    let mut blocks = agent.view.blocks.clone();
+    let mut blocks = if agent.meta.context == ContextMode::Chat {
+      agent.view.blocks.clone()
+    } else {
+      vec![]
+    };
     blocks.push(log);
     Some(ai::Ask {
-      model: agent.model.clone(),
+      model: agent.meta.model.clone(),
       effort,
       system,
       blocks,
@@ -932,43 +881,6 @@ impl Chat {
     }
   }
 
-  /// The user's other assistants, each its name and about, then the
-  /// archived; with a query, those it matches (each word in its name,
-  /// about or instructions), best first.
-  fn peers(&self, query: &str) -> String {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    let mut them: Vec<(usize, crate::assistant::Assistant)> = crate::assistant::all()
-      .into_iter()
-      .filter(|a| a.id != self.me.id)
-      .map(|a| {
-        let hay = format!("{} {} {}", a.name, a.about, a.instructions).to_lowercase();
-        (words.iter().filter(|w| hay.contains(w.as_str())).count(), a)
-      })
-      .filter(|(hits, _)| words.is_empty() || *hits > 0)
-      .collect();
-    them.sort_by_key(|(hits, _)| std::cmp::Reverse(*hits));
-    let shown = |a: &crate::assistant::Assistant| {
-      if a.about.is_empty() {
-        a.name.clone()
-      } else {
-        format!("{}: {}", a.name, a.about)
-      }
-    };
-    let mut said = if !them.is_empty() {
-      them.iter().map(|(_, a)| shown(a)).collect::<Vec<_>>().join("\n")
-    } else if words.is_empty() {
-      "No other assistants yet.".to_string()
-    } else {
-      return "None matches.".into();
-    };
-    let archived: Vec<String> = crate::assistant::archived().iter().map(shown).collect();
-    if words.is_empty() && !archived.is_empty() {
-      said += "\n\nArchived (restore_assistant brings one back):\n";
-      said += &archived.join("\n");
-    }
-    said
-  }
-
   /// An agent's page: its log, and what streams.
   pub(super) fn agent_page(&self, name: &str) {
     let log = self.mem.agent(name).map(|log| {
@@ -997,6 +909,78 @@ impl Chat {
 mod tests {
   use super::*;
 
+  #[tokio::test]
+  async fn memory_tools_cannot_cross_logs_even_with_explicit_scope() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = crate::chat::tests::open(dir.path());
+    let kit = {
+      let mut chat = engine.lock();
+      chat.push(None, Kind::User, "quartz mainonly");
+      for (name, text) in [("Vera", "quartz ownonly"), ("Warren", "quartz peeronly")] {
+        chat.mem.agent_new(Some(name), &AgentMeta::default()).unwrap();
+        chat.mem.agent_push(name, Kind::User, text).unwrap();
+      }
+      let agent = chat.agent("Vera").unwrap();
+      agent.view.blocks.push(Block::new("hidden snapshot", false));
+      let ask = chat.agent_ask("Vera").unwrap();
+      assert_eq!(ask.blocks.len(), 1);
+      assert!(ask.blocks[0].text.contains("ownonly"));
+      chat.agents.get_mut("Vera").unwrap().meta.context = ContextMode::Chat;
+      assert_eq!(chat.agent_ask("Vera").unwrap().blocks.len(), 2);
+      chat.kit(chat.agents.get("Vera"))
+    };
+    let call = async |tool: &str, args| kit.call(tool.into(), args, Default::default()).await;
+    for scope in ["all", "chat", "notes", "facts", "agents", "summaries"] {
+      let out = call("search", json!({"query":"quartz","scope":scope,"agent":"Warren"})).await;
+      assert!(
+        out.text.contains("ownonly") && !out.text.contains("mainonly") && !out.text.contains("peeronly"),
+        "{}",
+        out.text
+      );
+    }
+    assert!(call("unfold", json!({"id":"Warren"})).await.fail);
+    assert!(call("unfold", json!({"id":"Acorn"})).await.fail);
+    assert!(
+      call("unfold", json!({"id":0,"around":10}))
+        .await
+        .text
+        .contains("ownonly")
+    );
+    assert!(call("remember", json!({})).await.fail);
+    assert!(call("date", json!({"id":"Warren"})).await.fail);
+    engine.lock().push(None, Kind::User, "main chat only");
+    assert_eq!(call("date", json!({"id":1})).await.text, "No message 1.");
+    assert_eq!(call("unfold", json!({"id":1})).await.text, "No message 1.");
+    let hits = engine.search_tool(MAIN, &json!({"query":"quartz"}));
+    assert!(
+      hits.contains("mainonly") && !hits.contains("peeronly") && !hits.contains("ownonly"),
+      "{hits}"
+    );
+    let hits = engine.search_tool(MAIN, &json!({"query":"quartz","scope":"agents","agent":"Warren"}));
+    assert!(hits.contains("peeronly") && !hits.contains("ownonly"), "{hits}");
+    assert!(engine.unfold(&json!({"id":"Vera"})).text.contains("ownonly"));
+  }
+
+  #[test]
+  fn task_overrides_and_brief_default() {
+    use serde_json::json;
+    let task = Task::parse(&json!("review"), &json!({})).ok().unwrap();
+    assert_eq!(task.meta.context, ContextMode::Brief);
+    let task = Task::parse(
+      &json!({"task":"review","name":"Warren","model":"specific","context":"brief"}),
+      &json!({"model":"general","effort":"high","context":"chat"}),
+    )
+    .ok()
+    .unwrap();
+    assert_eq!(task.meta.model.name(), "specific");
+    assert_eq!(task.meta.effort, Some(Effort::High));
+    assert_eq!(task.meta.context, ContextMode::Brief);
+    for name in ["main", "MAIN", "Acorn", "../other", ""] {
+      assert!(Task::parse(&json!({"task":"review","name":name}), &json!({})).is_err());
+    }
+  }
+
   #[test]
   fn requested_model_defaults_to_configured_model_and_accepts_any_non_empty_id() {
     use serde_json::json;
@@ -1024,10 +1008,15 @@ mod tests {
       (Model::new("deepseek-v4-pro"), None, default_effort),
       (Model::default(), Some(Effort::Medium), Effort::Medium),
     ] {
-      let name = chat.mem.agent_new(explicit, model.clone()).unwrap();
+      let meta = AgentMeta {
+        effort: explicit,
+        model,
+        ..Default::default()
+      };
+      let name = chat.mem.agent_new(None, &meta).unwrap();
       chat
         .agents
-        .insert(name.clone(), Agent::new(&name, explicit, model, View::default()));
+        .insert(name.clone(), Agent::new(&name, meta, View::default()));
       assert_eq!(chat.agent_ask(&name).unwrap().effort, expected);
     }
   }
@@ -1042,8 +1031,8 @@ mod tests {
     }
     let name = {
       let mut chat = engine.lock();
-      let name = chat.mem.agent_new(None, Model::default()).unwrap();
-      let mut agent = Agent::new(&name, None, Model::default(), View::default());
+      let name = chat.mem.agent_new(None, &AgentMeta::default()).unwrap();
+      let mut agent = Agent::new(&name, AgentMeta::default(), View::default());
       agent.doing = Doing::Calling {
         call: call.handle.clone(),
         again: false,
@@ -1099,7 +1088,7 @@ mod tests {
       let mut chat = engine.lock();
       chat
         .agents
-        .insert("Test".into(), Agent::new("Test", None, Model::default(), view));
+        .insert("Test".into(), Agent::new("Test", AgentMeta::default(), view));
       assert!(chat.agent_ask("Test").unwrap().imgs.is_empty());
     }
     halt.cancel();
@@ -1149,10 +1138,10 @@ mod tests {
     assert_eq!(after.purged(), since);
     assert_eq!(before.purged().len(), 4);
     let mut chat = engine.lock();
-    let name = chat.mem.agent_new(None, Model::default()).unwrap();
+    let name = chat.mem.agent_new(None, &AgentMeta::default()).unwrap();
     chat
       .agents
-      .insert(name.clone(), Agent::new(&name, None, Model::default(), view));
+      .insert(name.clone(), Agent::new(&name, AgentMeta::default(), view));
     let kit = chat.kit(chat.agents.get(&name));
     drop(chat);
     assert_eq!(kit.purged(), since, "though its call is built after them");

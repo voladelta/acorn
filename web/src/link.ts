@@ -1,21 +1,10 @@
-// Link
-// ====
-// How the window reaches the assistants' engines in acorn-server: a
-// command is a POST, each sent after the one before; the events come by
-// long polling (server/src/main.rs). Every request carries the server's
-// token as a cookie, set by opening the link the server printed.
-//
-// The server is reached, or not since a request failed (why), till a
-// request gets through. Events lost (too old, or another run of the
-// server's) are told after the assistants anew, as what was lost of them
-// a roster replaces.
-
-import type { Assistant, Command, Event } from './wire.ts';
+// One chat, serialized commands and long-polled events.
+import type { ChatInfo, Command, Event } from './wire.ts';
 
 /** What the window is told. */
 export interface Sink {
-  /** The server's assistants, all: at first, and anew once events were lost. */
-  roster(assistants: Assistant[]): void;
+  /** The server's chat: at first, and anew once events were lost. */
+  hello(chat: ChatInfo): void;
   /** A chat's event. */
   hear(chat: string, ev: Event): void;
   /** Events were lost: the chat shown is to be told anew. */
@@ -24,16 +13,13 @@ export interface Sink {
   reach(down: string | null): void;
 }
 
-/** The assistant a chat is with (a thread's: its answerer). */
-export const whose = (chat: string) => chat.split('/')[0];
-
 /** How long a command may take to get there. */
 const SEND_WAIT = 15_000;
 /** How long after a failed poll the next. */
 const RETRY = 2000;
 
 interface Hello {
-  assistants: Assistant[];
+  chat: ChatInfo;
 }
 
 interface Batch {
@@ -53,11 +39,11 @@ function reach(why: string | null) {
 const why = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** The server's assistants, then every chat's events, polled, till
+/** The chat and its events, polled, till
  * `signal` aborts. Epoch and seq are numbers the server counts from: an
  * epoch is nanoseconds, past 2^53, so they go back as they came, as text.
  * Lost events are polled on from where the batch ends, after the
- * assistants anew: those told twice are told the same. */
+ * chat metadata: those told twice are told the same. */
 export async function listen(sink: Sink, signal: AbortSignal) {
   told = sink.reach;
   let at: [string, string] | null = null;
@@ -68,7 +54,7 @@ export async function listen(sink: Sink, signal: AbortSignal) {
         const raw = await get('/api/hello', signal);
         at ??= cursor(raw);
         reach(null);
-        sink.roster((JSON.parse(raw) as Hello).assistants);
+        sink.hello((JSON.parse(raw) as Hello).chat);
         if (lost) {
           lost = false;
           sink.lost();

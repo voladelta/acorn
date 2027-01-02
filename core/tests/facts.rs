@@ -1,4 +1,4 @@
-//! Facts kept, shadowed, forgotten and purged across assistants, in their own
+//! Facts kept, corrected, forgotten and purged, in their own
 //! test binary so setting `ACORN_DIR` happens before `config::get()` is
 //! ever initialized in this process.
 
@@ -18,7 +18,7 @@ fn on_disk(dir: &std::path::Path, text: &str) -> bool {
 }
 
 #[test]
-fn facts_shared_shadowed_and_erased_on_forget() {
+fn facts_corrected_and_erased_on_forget() {
   let home = tempfile::tempdir().unwrap();
   // SAFETY: sole test in this binary, before any `config::get()` call.
   unsafe {
@@ -26,8 +26,7 @@ fn facts_shared_shadowed_and_erased_on_forget() {
     std::env::set_var("ACORN_CHATS", home.path().join("chats"));
   }
 
-  let fact = |mine, subject: &str, predicate: &str, value: &str, many| facts::Fact {
-    mine,
+  let fact = |subject: &str, predicate: &str, value: &str, many| facts::Fact {
     subject: subject.into(),
     predicate: predicate.into(),
     value: value.into(),
@@ -36,17 +35,22 @@ fn facts_shared_shadowed_and_erased_on_forget() {
     msg: 3,
   };
   assert!(
-    facts::remember("main", fact(false, "User", "editor", "vim", false))
+    facts::remember("main", fact("User", "editor", "vim", false))
       .unwrap()
-      .contains("every assistant")
+      .contains("Kept")
   );
-  let said = facts::remember("max", fact(false, " user ", "Editor", "Helix", false)).unwrap();
+  // A legacy private row remains visible and can be corrected like a new fact.
+  let db = rusqlite::Connection::open(home.path().join("home/facts.db")).unwrap();
+  db.execute("update facts set owner = 'main' where id = 1", []).unwrap();
+  assert!(facts::prompt("main").contains("vim"));
+  assert!(!facts::prompt("other").contains("vim"));
+  drop(db);
+  let said = facts::remember("main", fact(" user ", "Editor", "Helix", false)).unwrap();
   assert!(said.contains("replaces #1 vim"), "{said}");
-  facts::remember("max", fact(true, "user", "editor", "emacs", false)).unwrap();
-  facts::remember("main", fact(false, "user", "language", "Rust", true)).unwrap();
-  facts::remember("main", fact(false, "user", "language", "Go", true)).unwrap();
+  facts::remember("main", fact("user", "language", "Rust", true)).unwrap();
+  facts::remember("main", fact("user", "language", "Go", true)).unwrap();
   assert!(
-    facts::remember("main", fact(false, "user", "language", "Go", true))
+    facts::remember("main", fact("user", "language", "Go", true))
       .unwrap()
       .starts_with("Already kept")
   );
@@ -58,18 +62,7 @@ fn facts_shared_shadowed_and_erased_on_forget() {
       && !main.contains("emacs"),
     "{main}"
   );
-  let max = facts::prompt("max");
-  assert!(
-    max.contains("user / editor: emacs (yours)") && !max.contains("Helix"),
-    "max's own shadows everyone's: {max}"
-  );
-  assert!(
-    facts::forget("main", 3).unwrap().starts_with("No fact"),
-    "main doesn't see max's"
-  );
-  assert!(facts::forget("max", 3).unwrap().starts_with("Forgot"));
-  assert!(facts::prompt("max").contains("Helix"));
-  facts::remember("main", fact(false, "user", "password", SECRET, false)).unwrap();
+  facts::remember("main", fact("user", "password", SECRET, false)).unwrap();
   let id = facts::prompt("main")
     .lines()
     .find(|l| l.contains(SECRET))
@@ -83,17 +76,8 @@ fn facts_shared_shadowed_and_erased_on_forget() {
   assert!(facts::prompt("nobody").contains("Helix") && !facts::prompt("nobody").contains("emacs"));
 
   // a purge by text forgets what holds it, of the facts an assistant sees
-  facts::remember("main", fact(false, "user", "password", SECRET, false)).unwrap();
-  facts::remember(
-    "main",
-    fact(true, &format!("Key {SECRET}"), "use", "the staging API", false),
-  )
-  .unwrap();
-  facts::remember(
-    "max",
-    fact(true, "user", "token", &format!("it is {SECRET}, kept"), false),
-  )
-  .unwrap();
+  facts::remember("main", fact("user", "password", SECRET, false)).unwrap();
+  facts::remember("main", fact(&format!("Key {SECRET}"), "use", "the staging API", false)).unwrap();
   assert_eq!(facts::purge("main", SECRET).unwrap(), 2);
   assert_eq!(facts::purge("main", SECRET).unwrap(), 0);
   let main = facts::prompt("main");
@@ -102,10 +86,5 @@ fn facts_shared_shadowed_and_erased_on_forget() {
     main.contains("Helix") && main.contains("language: Rust"),
     "the rest kept: {main}"
   );
-  assert!(
-    facts::prompt("max").contains(SECRET),
-    "max's own is not main's to forget"
-  );
-  assert_eq!(facts::purge("max", SECRET).unwrap(), 1);
   assert!(!on_disk(&home.path().join("home"), SECRET), "a fact purged is erased");
 }

@@ -83,11 +83,11 @@ test('field guide prefill sets draft, closes guide, and selects highlight span o
 
   store.set({ guide: true, draft: '' });
   const before = store.get().draftSeq;
-  store.prefill('Make me an editor called Vera', 'an editor called Vera');
+  store.prefill('Save a role for an editor called Vera', 'an editor called Vera');
   assert.equal(store.get().guide, false);
-  assert.equal(store.get().draft, 'Make me an editor called Vera');
+  assert.equal(store.get().draft, 'Save a role for an editor called Vera');
   assert.equal(store.get().draftSeq, before + 1);
-  assert.deepEqual(store.takeSelection(), [8, 29]);
+  assert.deepEqual(store.takeSelection(), [16, 37]);
   assert.equal(store.takeSelection(), null);
   store.set({ draft: '' });
 });

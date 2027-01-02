@@ -1,12 +1,11 @@
 //! The DM
 //! ======
-//! The owner's DM with the bot, as Telegram App's chat: what they write
+//! The owner's DM with the bot, as Acorn's chat: what they write
 //! there is said in it (a photo, video, sound or document with it, a quote
 //! of what they answered), and what the chat says goes back, with the
 //! files it shows. All the assistant says is sent; what
 //! the owner wrote to it in the app, quoted, and the replies to that
-//! without a buzz, since they are at their desk; another assistant's
-//! answer ("[Max] ...") under its name; a reminder, loud. A turn the
+//! without a buzz; a reminder, loud. Freelancer reports stay in the app. A turn the
 //! owner began by calling on the bot in a group answers there, as a reply
 //! to them; its notes still come to the DM. "typing" shows where the turn
 //! answers while it runs.
@@ -122,7 +121,7 @@ fn room_of(via: &str) -> Option<(i64, i64)> {
 
 /// What Telegram gets of a chat's entry: its text (empty: its files
 /// alone), whether it goes without a buzz, and where; its files go after.
-pub fn mirrored(entry: &Entry, route: &mut Route, assistant: impl Fn(&str) -> bool) -> Option<(String, bool, To)> {
+pub fn mirrored(entry: &Entry, route: &mut Route) -> Option<(String, bool, To)> {
   let via = entry.via.as_deref();
   let text = entry.text.trim();
   let (quiet, to) = match *route {
@@ -151,11 +150,6 @@ pub fn mirrored(entry: &Entry, route: &mut Route, assistant: impl Fn(&str) -> bo
       *route = Route::Dm { loud: true };
       None
     }
-    Kind::Work => {
-      let (head, said) = text.split_once('\n')?;
-      let name = head.strip_prefix('[')?.strip_suffix(']')?;
-      assistant(name).then(|| (format!("**{name}:**\n{}", said.trim()), quiet, to))
-    }
     Kind::Acorn if via == Some(TIMER) => Some((text.to_string(), false, To::Dm)),
     Kind::Acorn if !text.is_empty() || !entry.images.is_empty() => Some((text.to_string(), quiet, to)),
     Kind::Note if !text.is_empty() => Some((format!("_{text}_"), quiet, To::Dm)),
@@ -177,7 +171,6 @@ struct Typing {
 pub async fn mirror(tg: Arc<Tg>, mut events: UnboundedReceiver<Event>) {
   let typing = Arc::new(Typing::default());
   tokio::spawn(typist(tg.clone(), typing.clone()));
-  let assistant = |name: &str| acorn_core::assistant::find(name).is_some();
   while let Some(ev) = events.recv().await {
     match ev {
       Event::State(state) => {
@@ -186,7 +179,7 @@ pub async fn mirror(tg: Arc<Tg>, mut events: UnboundedReceiver<Event>) {
         }
       }
       Event::Entry { agent: None, entry, .. } => {
-        let said = mirrored(&entry, &mut tg.route.lock(), assistant);
+        let said = mirrored(&entry, &mut tg.route.lock());
         let (Some((text, silent, to)), Some(owner)) = (said, tg.owner()) else {
           continue;
         };

@@ -54,9 +54,8 @@ pub fn pump(chat: &mut Chat) {
 
 /// Start background note distillation if a batch is ready (or `force`d).
 pub fn pump_notes(chat: &mut Chat, force: bool) {
-  // Only run automatic note distillation on user-facing chats (not assistant-to-assistant threads)
-  // when an API key is configured.
-  if chat.with.is_some() || config::get().llm_api_key.is_empty() {
+  // Only run automatic note distillation when an API key is configured.
+  if config::get().llm_api_key.is_empty() {
     return;
   }
   let Some((from, to)) = chat.mem.next_distill(force) else {

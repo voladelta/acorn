@@ -4,7 +4,7 @@
 //! every chat (`hub`), keeps what they say as numbered events, and serves
 //! the web window (web/dist: `cd web && bun run build`) and its API:
 //!
-//! - `GET /api/hello`: the assistants, and the last event's number;
+//! - `GET /api/hello`: the chat, and the last event's number;
 //! - `GET /api/events?after=N`: the events after N, waiting up to 25 s
 //!   for one (`lost`: some were dropped, too old);
 //! - `POST /api/cmd?chat=ID`: a `Command` (JSON) to a chat, once it is open
@@ -338,7 +338,7 @@ fn same(a: &str, b: &str) -> bool {
 
 async fn hello(State(s): State<Server>) -> Response {
   let seq = s.log.lock().unwrap().last();
-  Json(serde_json::json!({ "assistants": acorn_core::assistant::all(), "epoch": s.epoch, "seq": seq })).into_response()
+  Json(serde_json::json!({ "chat":{"id":acorn_core::config::get().chat,"name":"Acorn","about":"General assistant"}, "epoch": s.epoch, "seq": seq })).into_response()
 }
 
 /// The events after `after`, once there are some (or WAIT passes); a
@@ -387,17 +387,16 @@ async fn cmd(Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response 
   let Some(chat) = q.get("chat").cloned() else {
     return (StatusCode::BAD_REQUEST, "no chat").into_response();
   };
+  if chat != acorn_core::config::get().chat {
+    return StatusCode::NOT_FOUND.into_response();
+  }
   let cmd: Command = match serde_json::from_slice(&body) {
     Ok(cmd) => cmd,
     Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
   };
   // a chat still opening is waited for: its commands go once it is open
-  let id = chat.clone();
-  match tokio::task::spawn_blocking(move || hub::ready(&id))
-    .await
-    .ok()
-    .flatten()
-  {
+
+  match tokio::task::spawn_blocking(hub::ready).await.ok().flatten() {
     Some(engine) => {
       engine.command(cmd);
       StatusCode::NO_CONTENT.into_response()
@@ -411,10 +410,10 @@ async fn image(Query(q): Query<HashMap<String, String>>, req: Request) -> Respon
     return StatusCode::BAD_REQUEST.into_response();
   };
   let plain = |s: &str| !s.is_empty() && !s.starts_with('.') && !s.contains(['\\', '\0']);
-  if !plain(name) || name.contains('/') || !chat.split('/').all(plain) || chat.split('/').count() > 2 {
+  if !plain(name) || name.contains('/') || chat != &acorn_core::config::get().chat {
     return StatusCode::BAD_REQUEST.into_response();
   }
-  let path = hub::dir(chat).join("docs/images").join(name);
+  let path = hub::dir().join("docs/images").join(name);
   // by its kind, and in ranges, so a video plays from any point
   match ServeFile::new(&path).oneshot(req).await {
     Ok(res) => res.into_response(),
